@@ -6,9 +6,11 @@ export enum HttpStatusCode  {
     Unauthorized        = 401,
     Forbidden           = 403,
     NotFound            = 404,
+    Conflict            = 409,
     InputError          = 411,
+    PayloadTooLarge     = 413,
     UnprocessableEntity = 422,
+    TooManyRequests     = 429,
     ServerError         = 500,
     ServiceUnavailable  = 503,
-    
 }

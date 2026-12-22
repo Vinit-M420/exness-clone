@@ -1,7 +1,7 @@
 /// All curated Symbols
 
 export const AllSymbols = [
-  "APPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "NVDA", "NFLX", "AMD", "INTC",
+  "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "NVDA", "NFLX", "AMD", "INTC",
   "JPM", "BAC", "GS", "V", "MA", "BRK.B", "SPY", "QQQ", "DIA",
   "KO", "PEP", "MCD", "NKE", "SBUX", "DIS", "WMT", "COST", 
   "BINANCE:BTCUSDT", "BINANCE:ETHUSDT", "BINANCE:BNBUSDT", "BINANCE:SOLUSDT", "BINANCE:XRPUSDT", 

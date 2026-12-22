@@ -62,11 +62,12 @@ export const orders = pgTable("orders", {
   status: text("status").notNull().default("pending"),
   orderType: text("order_type").notNull(),
   // triggerType: text("trigger_type"), // "SL" | "TP" | "LIMIT"
-  triggerPrice: numeric("trigger_price", { precision: 20, scale: 2 }),
-  stopLoss: numeric("stop_loss", { precision: 20, scale: 2 }),
-  takeProfit: numeric("take_profit", { precision: 20, scale: 2 }),
-  entryPrice : numeric("entry_price", { precision: 20, scale: 2 }),
-  exitPrice : numeric("exit_price", { precision: 20, scale: 2 }),
+  // Prices keep 8 decimals: DOGE/XRP/ADA trade well below $1
+  triggerPrice: numeric("trigger_price", { precision: 28, scale: 8 }),
+  stopLoss: numeric("stop_loss", { precision: 28, scale: 8 }),
+  takeProfit: numeric("take_profit", { precision: 28, scale: 8 }),
+  entryPrice : numeric("entry_price", { precision: 28, scale: 8 }),
+  exitPrice : numeric("exit_price", { precision: 28, scale: 8 }),
   lotSize : numeric("lot_size", { precision: 20, scale: 2 }).notNull(),
   marginUsed: numeric("margin_used", { precision: 20, scale: 2 }),
   pnl: text("pnl"),

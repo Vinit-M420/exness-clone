@@ -1,67 +1,45 @@
 import { z } from "zod";
 import { AllSymbols } from "../../../data/allsymbols";
+import { validateExitLevels } from "../funcs/orderLevels";
 
-export const SymbolEnum = z.enum(AllSymbols);
+export const SymbolEnum = z.enum(AllSymbols, { message: "Unknown symbol" });
 export type Symbol = z.infer<typeof SymbolEnum>;
 
+// lot_size is numeric(20, 2) in Postgres
+const LotSize = z.number({ message: "Lot size must be a number" })
+  .min(0.01, "Lot size must be at least 0.01")
+  .max(100, "Lot size can be at most 100")
+  .refine((v) => Math.abs(Math.round(v * 100) - v * 100) < 1e-6, "Lot size can have at most 2 decimals");
+
+const Price = (name: string) => z.number({ message: `${name} must be a number` })
+  .positive(`${name} must be greater than 0`)
+  .finite();
+
 export const MarketOrderRequestSchema = z.object({
-    symbol: SymbolEnum,
-    side: z.enum(["buy", "sell"]),
-    lotSize: z.number().positive("Lot size must be greater than 0"),
-    stopLoss: z.number().positive().optional(),
-    takeProfit: z.number().positive().optional(),
-
-})
-
-export const LimitOrderRequestSchema = z.object({
-    symbol: SymbolEnum,
-    side: z.enum(["buy", "sell"]),
-    lotSize: z.number().positive("Lot size must be greater than 0"),
-    triggerPrice: z.number().positive("Trigger price must be greater than 0"),
-    stopLoss: z.number().positive().optional(),
-    takeProfit: z.number().positive().optional(),
-})
-.superRefine((data, ctx) => {
-  if (data.side === 'buy') { // long
-    if (data.stopLoss && data.stopLoss >= data.triggerPrice) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Stop loss cannot be greater than trigger price in buy position",
-        path: ["stopLoss"],
-      });
-    }
-    if (data.takeProfit && data.takeProfit <= data.triggerPrice) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Take profit cannot be less than trigger price in buy position",
-        path: ["takeProfit"],
-      });
-    }
-  }
-  
-  if (data.side === 'sell') { // short
-    if (data.stopLoss && data.stopLoss <= data.triggerPrice) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Stop loss cannot be less than trigger price in sell position",
-        path: ["stopLoss"],
-      });
-    }
-    if (data.takeProfit && data.takeProfit >= data.triggerPrice) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Take profit cannot be greater than trigger price in sell position",
-        path: ["takeProfit"],
-      });
-    }
-  }
+  symbol: SymbolEnum,
+  side: z.enum(["buy", "sell"], { message: "Side must be buy or sell" }),
+  lotSize: LotSize,
+  stopLoss: Price("Stop loss").optional(),
+  takeProfit: Price("Take profit").optional(),
 });
 
-export const AddLimitsSchema = z.object({
-  stopLoss: z.number().optional(),
-  takeProfit: z.number().optional(),
-  triggerPrice: z.number().optional(),
-}).refine(
-  data => data.stopLoss !== undefined || data.takeProfit !== undefined, {
-  message: "At least one of stopLoss or takeProfit or triggerPrice is required"
+export const LimitOrderRequestSchema = z.object({
+  symbol: SymbolEnum,
+  side: z.enum(["buy", "sell"], { message: "Side must be buy or sell" }),
+  lotSize: LotSize,
+  triggerPrice: Price("Trigger price"),
+  stopLoss: Price("Stop loss").optional(),
+  takeProfit: Price("Take profit").optional(),
 })
+.superRefine((data, ctx) => {
+  const error = validateExitLevels(data.side, data.triggerPrice, data.stopLoss, data.takeProfit, "the trigger price");
+  if (error) ctx.addIssue({ code: "custom", message: error, path: ["stopLoss"] });
+});
+
+// PUT /order/edit/:id replaces SL/TP: a level that is omitted or null is
+// cleared. triggerPrice (pending orders only) is left unchanged when omitted.
+export const EditOrderSchema = z.object({
+  stopLoss: Price("Stop loss").nullable().optional(),
+  takeProfit: Price("Take profit").nullable().optional(),
+  triggerPrice: Price("Trigger price").optional(),
+});

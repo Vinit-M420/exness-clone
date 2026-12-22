@@ -1,115 +1,87 @@
 import { config } from "../config";
 import { db } from "../db";
 import { Hono } from "hono";
-import { eq } from "drizzle-orm"
-import { users, users_watchlist } from "../db/schema"
+import { sql } from "drizzle-orm"
+import { users, users_watchlist, wallets } from "../db/schema"
 import { UserSigninSchema, UserSignupSchema } from "../schemas/user_schema";
 import { HttpStatusCode } from "../schemas/http_response";
+import { validationErrorBody } from "../schemas/validation";
+import { isUniqueViolation } from "../db/wallets";
 import { sign } from "hono/jwt";
 import { topsymbols } from "../../../data/topsymbols";
 
 const authRouter = new Hono();
 
-authRouter.post("/signup", async (c) =>{
-    
-    const body = await c.req.json();
-    const { name, email, password } = body;
+const TOKEN_TTL_SECONDS = 60 * 60 * 2; // 2 hours
 
-    const user = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.email, email))
+function issueToken(userId: string) {
+    return sign({ id: userId, exp: Math.floor(Date.now() / 1000) + TOKEN_TTL_SECONDS }, config.jwtSecret);
+}
 
-    const existingUser = user[0]
+// Emails are stored lower-cased from now on; older rows may not be, so
+// lookups compare case-insensitively.
+const emailMatches = (email: string) => sql`lower(${users.email}) = ${email}`;
 
-    if (existingUser){
-        return c.json({
-            message: "You are already signed up"
-        }, HttpStatusCode.Forbidden)
+authRouter.post("/signup", async (c) => {
+    const parsed = UserSignupSchema.safeParse(await c.req.json());
+    if (!parsed.success)
+        return c.json(validationErrorBody(parsed.error), HttpStatusCode.BadRequest);
+    const { name, email, password } = parsed.data;
+
+    const [existing] = await db.select({ id: users.id }).from(users).where(emailMatches(email)).limit(1);
+    if (existing)
+        return c.json({ message: "An account with this email already exists - log in instead" }, HttpStatusCode.Conflict);
+
+    try {
+        const hashedPass = await Bun.password.hash(password, { algorithm: "bcrypt" });
+
+        // User, wallet and starter watchlist together - a user without a
+        // wallet can't place any order
+        const userId = await db.transaction(async (tx) => {
+            const [insertedUser] = await tx.insert(users)
+                .values({ name, email, password: hashedPass })
+                .returning({ id: users.id });
+            if (!insertedUser) throw new Error("Failed to create user");
+
+            await tx.insert(wallets).values({ userId: insertedUser.id });
+            await tx.insert(users_watchlist).values(topsymbols.map((sym, index) => ({
+                userId: insertedUser.id,
+                symbol: sym.symbol,
+                orderIndex: index + 1,
+                updatedAt: new Date(),
+            })));
+            return insertedUser.id;
+        });
+
+        // Signed in straight away
+        const token = await issueToken(userId);
+        return c.json({ message: "User created Successfully", token }, HttpStatusCode.Created);
+    } catch (err) {
+        // Two signups with the same email at once
+        if (isUniqueViolation(err))
+            return c.json({ message: "An account with this email already exists - log in instead" }, HttpStatusCode.Conflict);
+        console.error("[Auth] Signup failed:", err);
+        return c.json({ message: "Couldn't create your account - please try again" }, HttpStatusCode.ServerError);
     }
-
-    const parsedBodyWithSuccess = UserSignupSchema.safeParse(body);
-
-    if(!parsedBodyWithSuccess.success){
-        const formatted = parsedBodyWithSuccess.error.flatten();        
-        return c.json({
-            message: "Email or Password has incorrect format",
-            errors: formatted.fieldErrors,
-        }, HttpStatusCode.BadRequest);
-    }
-
-    try{
-        const hashedPass = await Bun.password.hash(password, { algorithm: "bcrypt"});
-        const [insertedUser] = await db
-                            .insert(users)
-                            .values({ name, email, password: hashedPass })
-                            .returning({ id: users.id });
-        if (!insertedUser) 
-            return c.json({ message: "Failed to create user" }, HttpStatusCode.ServerError);
-        
-        const userId = insertedUser.id; 
-        const watchlistEntries = topsymbols.map((sym, index) => ({
-            userId,
-            symbol: sym.symbol,
-            orderIndex: index + 1,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-        }));
-
-        await db.insert(users_watchlist).values(watchlistEntries);
-
-        return c.json({ message: "User created Successfully" }, HttpStatusCode.Ok)
-    } catch(err){
-        return c.json( {
-            message: "Error in signing up the user",
-            error: err
-        }, HttpStatusCode.Forbidden)
-    }
-
-})
+});
 
 authRouter.post("/login", async (c) => {
-    const body = await c.req.json();
-    const { email, password } = body;
+    const parsed = UserSigninSchema.safeParse(await c.req.json());
+    if (!parsed.success)
+        return c.json(validationErrorBody(parsed.error), HttpStatusCode.BadRequest);
+    const { email, password } = parsed.data;
 
-    const parsed = UserSigninSchema.safeParse(body);
+    const [user] = await db.select({ id: users.id, password: users.password })
+        .from(users).where(emailMatches(email)).limit(1);
 
-    if(!parsed.success){
-        return c.json({
-            message: "Email or Password has incorrect format",
-            errors: parsed.error,
-        }, HttpStatusCode.BadRequest);
-    }
+    // Same answer for unknown email and wrong password, so the endpoint
+    // can't be used to find out who has an account
+    const valid = user ? await Bun.password.verify(password, user.password) : false;
+    if (!user || !valid)
+        return c.json({ message: "Incorrect email or password" }, HttpStatusCode.Unauthorized);
 
-    const user = await db
-        .select({ id: users.id, password: users.password, })
-        .from(users)
-        .where(eq(users.email, email))
-
-    const existingUser = user[0]
-
-    if (!existingUser){
-        return c.json({
-            message: "You are not signed up. Please sign up!"
-        }, HttpStatusCode.Forbidden)
-    }
-
-    try{
-        const isMatch = await Bun.password.verify(password, existingUser.password);
-        if(!isMatch){
-            return c.json({ message: "Invalid password" }, HttpStatusCode.BadRequest)
-        }else{
-            const payload = {
-                id: existingUser.id,
-                exp: Math.floor(Date.now() / 1000) + 60 * 50 * 2, // 2 hours
-            }
-            const token = await sign(payload, config.jwtSecret)
-            return c.json({token: token, message: "Login Successful"}, HttpStatusCode.Ok);
-        }
-    }
-    catch(err){
-        return c.json({ message: "Server error while signing in", error: err }, HttpStatusCode.ServerError)}
-    }
-)
+    const token = await issueToken(user.id);
+    return c.json({ token, message: "Login Successful" }, HttpStatusCode.Ok);
+});
 
 export default authRouter;
