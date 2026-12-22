@@ -6,6 +6,10 @@ import { config } from "../config";
 
 const FINNHUB_WS_URL = "wss://ws.finnhub.io";
 const MAX_RECONNECT_DELAY_MS = 30_000;
+// Finnhub sends trades and periodic pings; silence this long means the
+// connection is dead even if the socket still looks open (half-open TCP)
+const SILENCE_TIMEOUT_MS = 90_000;
+const WATCHDOG_INTERVAL_MS = 15_000;
 
 export type FinnhubTrade = { s: string; p: number; v: number; t: number };
 export type TradeMessage = { type: "trade"; data: FinnhubTrade[] };
@@ -13,6 +17,9 @@ export type TradeMessage = { type: "trade"; data: FinnhubTrade[] };
 let finnhubSocket: WebSocket | null = null;
 let reconnectDelay = 1000;
 let started = false;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let watchdog: ReturnType<typeof setInterval> | null = null;
+let lastMessageAt = 0;
 
 // Every symbol we want from Finnhub. Subscriptions are sticky (never dropped
 // while the process runs): the set is bounded by the curated symbol list
@@ -34,20 +41,63 @@ export function startFinnhub(
   started = true;
   if (!config.finnhubApiKey) return; // already warned in config
   connect();
+  watchdog = setInterval(checkSilence, WATCHDOG_INTERVAL_MS);
+}
+
+/** True while Finnhub is connected and has spoken recently. */
+export function isUpstreamLive() {
+  return finnhubSocket?.readyState === WebSocket.OPEN && Date.now() - lastMessageAt < SILENCE_TIMEOUT_MS;
+}
+
+function checkSilence() {
+  const socket = finnhubSocket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (Date.now() - lastMessageAt < SILENCE_TIMEOUT_MS) return;
+  console.warn(`[Finnhub] No data for ${SILENCE_TIMEOUT_MS / 1000}s - reconnecting`);
+  dropAndReconnect(socket);
+}
+
+// Forget the socket right away (close() on a dead connection can take a long
+// time to fire onclose) and schedule a fresh one.
+function dropAndReconnect(socket: WebSocket) {
+  if (finnhubSocket !== socket) return;
+  finnhubSocket = null;
+  socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+  try {
+    socket.close();
+  } catch {
+    // already closed
+  }
+  scheduleReconnect();
+}
+
+function scheduleReconnect() {
+  if (!started || reconnectTimer) return;
+  // Jitter so a fleet of restarts doesn't hammer Finnhub in lockstep
+  const delay = Math.round(reconnectDelay * (0.8 + Math.random() * 0.4));
+  console.warn(`[Finnhub] Disconnected, reconnecting in ${(delay / 1000).toFixed(1)}s`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
+  reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
 }
 
 function connect() {
+  if (!started) return;
   const socket = new WebSocket(`${FINNHUB_WS_URL}?token=${config.finnhubApiKey}`);
   finnhubSocket = socket;
 
   socket.onopen = () => {
     console.log(`[Finnhub] Connected, subscribing ${wanted.size} symbols`);
     reconnectDelay = 1000;
+    lastMessageAt = Date.now();
     // Fresh connection has no subscriptions - (re)send all of them
     for (const symbol of wanted) send(socket, "subscribe", symbol);
   };
 
   socket.onmessage = (event) => {
+    lastMessageAt = Date.now();
     let msg: { type?: string; data?: unknown; msg?: string };
     try {
       msg = JSON.parse(String(event.data));
@@ -66,12 +116,7 @@ function connect() {
     if (trades.length > 0) void processTrades(trades);
   };
 
-  socket.onclose = () => {
-    if (finnhubSocket === socket) finnhubSocket = null;
-    console.warn(`[Finnhub] Disconnected, reconnecting in ${reconnectDelay / 1000}s`);
-    setTimeout(connect, reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
-  };
+  socket.onclose = () => dropAndReconnect(socket);
 
   socket.onerror = (err) => console.error("[Finnhub] Socket error:", (err as ErrorEvent).message ?? err);
 }
@@ -117,6 +162,10 @@ export function subscribeSymbol(symbol: string) {
 
 export function closeFinnhub() {
   started = false;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (watchdog) clearInterval(watchdog);
+  reconnectTimer = null;
+  watchdog = null;
   const socket = finnhubSocket;
   finnhubSocket = null;
   if (socket) {

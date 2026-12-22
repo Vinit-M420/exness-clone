@@ -13,6 +13,7 @@ import orderRouter from './routes/orders';
 import candlesRouter from './routes/candles';
 import { db } from './db';
 import { redisClient } from './redis/client';
+import { isUpstreamLive } from './ws/finnhub';
 import { HttpStatusCode } from './schemas/http_response';
 
 const app = new Hono();
@@ -69,7 +70,9 @@ app.get('/health', async (c) => {
     withTimeout(redisClient.ping()).then(() => true, () => false),
   ]);
   const ok = dbOk && redisOk;
-  return c.json({ status: ok ? "ok" : "degraded", db: dbOk, redis: redisOk },
+  // priceFeed is informational: a Finnhub outage shouldn't make the platform
+  // restart a healthy API
+  return c.json({ status: ok ? "ok" : "degraded", db: dbOk, redis: redisOk, priceFeed: isUpstreamLive() },
     ok ? HttpStatusCode.Ok : HttpStatusCode.ServiceUnavailable);
 });
 
