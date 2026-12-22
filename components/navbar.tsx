@@ -12,18 +12,12 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Command, CommandEmpty, CommandGroup, CommandItem, CommandList } from '@/components/ui/command'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { AllSymbols_Metadata } from '@/data/allsymbols'
 import { Globe, Plus, X, History, LayoutGrid, Settings, CircleUserRound, LogOut } from 'lucide-react'
 import Link from 'next/link'
 import { toast } from 'sonner'
 import { clearSession } from '@/lib/api'
+import { DepositDialog } from '@/components/DepositDialog'
 
 const poppins = Poppins({
   weight: ['600', '700'],
@@ -55,6 +49,8 @@ type NavbarProps = {
   onCloseSymbol?: (symbol: string) => void
   onAddSymbol?: (symbol: string) => void
   walletBalance?: { balance: string; currency: string } | null
+  // Called with the new balance after demo funds are added
+  onDeposited?: (balance: number) => void
 }
 
 export default function Navbar({
@@ -64,6 +60,7 @@ export default function Navbar({
   onCloseSymbol,
   onAddSymbol,
   walletBalance,
+  onDeposited,
 }: NavbarProps = {}) {
   const router = useRouter()
   const isDashboard = !!onSelectSymbol
@@ -199,17 +196,12 @@ export default function Navbar({
                 Deposit
               </Button>
 
-              <Dialog open={depositOpen} onOpenChange={setDepositOpen}>
-                <DialogContent className="bg-[#141829] border-gray-700 text-gray-100">
-                  <DialogHeader>
-                    <DialogTitle>Deposit</DialogTitle>
-                    <DialogDescription className="text-gray-400">
-                      This is a learning project - deposits aren&apos;t wired up to any real
-                      payment provider, so no funds can be added here.
-                    </DialogDescription>
-                  </DialogHeader>
-                </DialogContent>
-              </Dialog>
+              <DepositDialog
+                open={depositOpen}
+                onOpenChange={setDepositOpen}
+                currency={walletBalance?.currency}
+                onDeposited={onDeposited}
+              />
             </>
           )}
 
