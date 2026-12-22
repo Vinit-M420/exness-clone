@@ -1,11 +1,16 @@
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { AllSymbols } from "../../../data/allsymbols";
-import { startFinnhub, subscribeSymbol, type TradeMessage } from "./finnhub";
+import { isUpstreamLive, startFinnhub, subscribeSymbol, type TradeMessage } from "./finnhub";
 import type { CandleUpdate } from "../types/candleType";
 
 // Real-time fan-out to browsers. Each client tells us which symbols it wants
 // ({type: "subscribe" | "unsubscribe", symbol}); it only receives trades and
 // candle updates for those.
+//
+// Every client also gets {type: "heartbeat", upstream} on connect and every
+// HEARTBEAT_MS. Browsers can't see protocol-level pings, so this is how a
+// client notices a silently dead connection (no heartbeat -> reconnect), and
+// `upstream` tells it whether market data is actually flowing from Finnhub.
 
 export type ClientData = { symbols: Set<string> };
 type Client = ServerWebSocket<ClientData>;
@@ -13,7 +18,20 @@ type Client = ServerWebSocket<ClientData>;
 const MAX_SYMBOLS_PER_CLIENT = 50;
 const KNOWN_SYMBOLS = new Set<string>(AllSymbols);
 
+export const HEARTBEAT_MS = 15_000;
+
 const clients = new Set<Client>();
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+function heartbeatMessage() {
+  return JSON.stringify({ type: "heartbeat", upstream: isUpstreamLive(), t: Date.now() });
+}
+
+function sendHeartbeats() {
+  if (clients.size === 0) return;
+  const msg = heartbeatMessage();
+  for (const client of clients) client.send(msg);
+}
 
 export function newClientData(): ClientData {
   return { symbols: new Set() };
@@ -43,6 +61,7 @@ function broadcastCandles(updates: CandleUpdate[]) {
 
 export function startPriceFeed() {
   startFinnhub(broadcastTrades, broadcastCandles);
+  heartbeatTimer ??= setInterval(sendHeartbeats, HEARTBEAT_MS);
 }
 
 export const websocketHandlers: WebSocketHandler<ClientData> = {
@@ -52,9 +71,14 @@ export const websocketHandlers: WebSocketHandler<ClientData> = {
   // and resubscribes instead of growing server memory without bound.
   backpressureLimit: 1024 * 1024,
   closeOnBackpressureLimit: true,
+  // Protocol pings (browsers answer them automatically) drop clients that
+  // vanished without closing - e.g. a laptop that went to sleep
+  sendPings: true,
+  idleTimeout: 60,
 
   open(ws) {
     clients.add(ws);
+    ws.send(heartbeatMessage());
   },
 
   message(ws, message) {
@@ -82,6 +106,8 @@ export const websocketHandlers: WebSocketHandler<ClientData> = {
 };
 
 export function closeAllClients() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
   for (const client of clients) client.close(1001, "Server shutting down");
   clients.clear();
 }

@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '../ui/input-group'
 import { Order } from '@/types/orderInterface'
 import { TPSLInput } from '../TPSLinput'
-import { useTicker } from './hooks/usePriceStoreHook'
+import { useFeedStatus, useTicker } from './hooks/usePriceStoreHook'
 import { toast } from 'sonner'
 import { displaySymbol } from './funcs/orderStatusToasts'
 import { formatPrice } from './funcs/deriveAskBid'
@@ -51,6 +51,11 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
   const ticker = useTicker(selectedSymbol)
 
   const hasPrice = !!ticker
+  // Prices on screen but no longer live: don't let anyone trade on them
+  const feedStatus = useFeedStatus()
+  const pricesPaused = hasPrice && feedStatus !== 'open'
+  // Pending orders don't trade at the current price, so they stay available
+  const marketPaused = pricesPaused && orderType === 'Market'
   const buyPrice = ticker?.ask ?? 0
   const sellPrice = ticker?.bid ?? 0
   const spread = buyPrice - sellPrice
@@ -90,7 +95,7 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
   })
 
   async function submitOrder(side: 'BUY' | 'SELL') {
-    if (submittingRef.current || !selectedSymbol) return;
+    if (submittingRef.current || !selectedSymbol || marketPaused) return;
     if (formError) {
       toast.error("Check the order", { description: formError })
       return
@@ -174,20 +179,28 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
         <div className="grid grid-cols-2 gap-3">
           <div className="bg-linear-to-br from-red-950/30 to-transparent border border-red-900/30 rounded-lg p-3">
             <div className="text-xs text-red-400 mb-1">Sell</div>
-            <div className={`font-bold tabular-nums text-red-400 ${hasPrice ? getPriceClass(sellPrice) : "text-2xl"}`}>
+            <div className={`font-bold tabular-nums text-red-400 transition-opacity ${pricesPaused ? "opacity-40" : ""} ${hasPrice ? getPriceClass(sellPrice) : "text-2xl"}`}>
               {hasPrice ? formatPrice(sellPrice) : "—"}
             </div>
           </div>
 
           <div className="bg-linear-to-br from-blue-950/30 to-transparent border border-blue-900/30 rounded-lg p-3">
             <div className="text-xs text-blue-400 mb-1">Buy</div>
-            <div className={`font-bold tabular-nums text-blue-400 ${hasPrice ? getPriceClass(buyPrice) : "text-2xl"}`}>
+            <div className={`font-bold tabular-nums text-blue-400 transition-opacity ${pricesPaused ? "opacity-40" : ""} ${hasPrice ? getPriceClass(buyPrice) : "text-2xl"}`}>
               {hasPrice ? formatPrice(buyPrice) : "—"}
             </div>
           </div>
         </div>
         {!hasPrice && selectedSymbol && (
           <p className="-mt-2 text-xs text-gray-500">Waiting for the first trade on this symbol…</p>
+        )}
+        {pricesPaused && (
+          <p role="status" className="-mt-2 flex items-center gap-1.5 text-xs text-amber-400">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            {feedStatus === 'delayed'
+              ? 'Market data delayed - market orders paused'
+              : 'Live prices paused - reconnecting…'}
+          </p>
         )}
 
         {/* Spread Indicator */}
@@ -302,7 +315,7 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
       <div className="border-t border-gray-800 p-4 grid grid-cols-2 gap-3">
         <Button
           onClick={() => submitOrder('SELL')}
-          disabled={isSubmitting || !selectedSymbol}
+          disabled={isSubmitting || !selectedSymbol || marketPaused}
           className="h-12 bg-linear-to-br from-red-600 to-red-700 hover:from-red-700 hover:to-red-800 text-white font-semibold"
         >
           Sell
@@ -310,7 +323,7 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
         </Button>
         <Button
           onClick={() => submitOrder('BUY')}
-          disabled={isSubmitting || !selectedSymbol}
+          disabled={isSubmitting || !selectedSymbol || marketPaused}
           className="h-12 bg-linear-to-br from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-semibold"
         >
           Buy

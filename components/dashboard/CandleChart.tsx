@@ -23,6 +23,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Command, CommandEmpty, CommandGroup, CommandItem, CommandList } from '@/components/ui/command'
 import { AllSymbols_Metadata } from '@/data/allsymbols'
 import { useCandleStream, useFeedStatus } from './hooks/usePriceStoreHook'
+import { getPriceFeed } from '@/lib/priceFeed'
 
 interface CandlestickChartProps {
   selectedSymbol: string | null
@@ -166,9 +167,23 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
     setTimeout(() => setJustSaved(false), 1500)
   }
 
+  // Live updates missed while the feed was down leave a hole in the chart:
+  // reload history whenever live data resumes after an outage
+  const [historyReload, setHistoryReload] = useState(0)
+  useEffect(() => {
+    const feed = getPriceFeed()
+    let prev = feed.getStatus()
+    return feed.subscribeStatus(() => {
+      const next = feed.getStatus()
+      if (next === 'open' && (prev === 'reconnecting' || prev === 'delayed')) setHistoryReload((n) => n + 1)
+      prev = next
+    })
+  }, [])
+
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   // STEP 1: Fetch historical candles, then connect to WebSocket
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  const loadedKeyRef = useRef('')
   useEffect(() => {
     if (!selectedSymbol) {
       return
@@ -176,7 +191,12 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
 
     let cancelled = false
     renderModeRef.current = 'full'
-    setChartData([])
+    // A backfill after reconnecting keeps the current candles on screen
+    const key = `${selectedSymbol}|${timeframeMinutes}`
+    if (loadedKeyRef.current !== key) {
+      loadedKeyRef.current = key
+      setChartData([])
+    }
     setChartError(null)
 
     const loadHistory = async () => {
@@ -229,7 +249,7 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
     return () => {
       cancelled = true
     }
-  }, [selectedSymbol, timeframeMinutes])
+  }, [selectedSymbol, timeframeMinutes, historyReload])
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   // STEP 2: Real-time candle updates from the shared price feed
@@ -536,9 +556,9 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
         {/* Status Indicators */}
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
-            <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : feedStatus === 'reconnecting' ? 'bg-amber-500 animate-pulse' : 'bg-gray-500'}`} />
-            <span className="text-xs text-gray-400">
-              {isConnected ? 'Live' : feedStatus === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}
+            <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : feedStatus === 'reconnecting' || feedStatus === 'delayed' ? 'bg-amber-500 animate-pulse' : 'bg-gray-500'}`} />
+            <span className="text-xs text-gray-400" data-testid="feed-status">
+              {isConnected ? 'Live' : feedStatus === 'reconnecting' ? 'Reconnecting…' : feedStatus === 'delayed' ? 'Market data delayed' : 'Connecting…'}
             </span>
           </div>
 
