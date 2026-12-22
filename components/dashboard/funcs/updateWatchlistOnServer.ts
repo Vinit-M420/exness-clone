@@ -1,21 +1,8 @@
 import { SymbolType } from "@/types/symbolType";
-import "dotenv/config"
+import { apiFetch } from "@/lib/api";
 
-export const updateWatchlistOnServer = async (list: SymbolType[], jwtToken : string) => {
-  
-    const payload = list.map((item, index) => ({
-        symbol: item.symbol,
-        orderIndex: index + 1,
-    }));
-    
-    // console.log("payload: " ,payload)
-
-    await fetch(`${process.env.NEXT_PUBLIC_API_BASE}/api/v1/user/watchlist`, {
-        method: "PUT",
-        body: JSON.stringify(payload),
-        headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${jwtToken}`,
-        },
-    });
+// Persist the watchlist order. Callers decide how to surface failures.
+export const updateWatchlistOnServer = async (list: SymbolType[]) => {
+  const payload = list.map((item, index) => ({ symbol: item.symbol, orderIndex: index + 1 }));
+  await apiFetch("/user/watchlist", { method: "PUT", body: payload });
 };

@@ -1,14 +1,15 @@
 'use client'
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import Navbar from '@/components/navbar'
 import InstrumentsPanel from '@/components/dashboard/InstrumentsPanel'
 import OrderTabs from '@/components/dashboard/OrdersTab'
 import OrderPlacingPanel from '@/components/dashboard/OrderPlacingPanel'
-// import BackgroundEffects from '@/components/BackgroundEffects'
-// import { Ticker } from '@/types/tickerType';
 import { Order } from "@/types/orderInterface"
 import CandleChart from '@/components/dashboard/CandleChart';
 import { diffOrders, showOrderEventToast } from '@/components/dashboard/funcs/orderStatusToasts';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { apiFetch, getToken, isTokenExpired, redirectToLogin } from '@/lib/api';
 
 // Limit fills and SL/TP closes happen server-side with no push to the client,
 // so orders + balance are polled while the tab is visible to pick them up
@@ -16,7 +17,6 @@ const ORDER_POLL_MS = 3000;
 const DEFAULT_SYMBOL = 'BINANCE:BTCUSDT';
 
 export default function DashboardPage() {
-  // const [tickers, setTickers] = useState<Record<string, Ticker>>({});
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(false);
   // Saved tabs live in localStorage, which the server render can't see. Start
@@ -27,11 +27,16 @@ export default function DashboardPage() {
   const [tabsRestored, setTabsRestored] = useState(false);
   const [walletBalance, setWalletBalance] = useState<{ balance: string; currency: string } | null>(null);
   const [tableRerender, setTableRerender] = useState(false);
-  const [jwtToken] = useState<string | null>(() => {
-    if (typeof window !== "undefined") {
-      return localStorage.getItem("token"); }
-    return null;
-  });
+  const [jwtToken] = useState<string | null>(() => getToken());
+  const router = useRouter();
+
+  // Logged out, or the token has expired: go log in instead of showing an
+  // empty dashboard whose every request fails
+  useEffect(() => {
+    const token = getToken();
+    if (!token) router.replace('/login');
+    else if (isTokenExpired(token)) redirectToLogin('expired');
+  }, [router]);
 
   // Restore saved tabs once mounted, and start on the last one (or BTC, which
   // the chart shows by default) so the order panel always has a symbol.
@@ -65,11 +70,7 @@ export default function DashboardPage() {
   const fetchWallet = useCallback(async () => {
     if (!jwtToken) return;
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_BASE}/api/v1/wallet/get`, {
-        headers: { Authorization: `Bearer ${jwtToken}` },
-      });
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await apiFetch<{ response?: { balance: string; currency: string } }>('/wallet/get');
       if (data.response) setWalletBalance(data.response);
     } catch (err) {
       console.error("Failed to fetch wallet balance", err);
@@ -101,23 +102,7 @@ export default function DashboardPage() {
     try {
       if (!silent) setLoading(true)
 
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_BASE}/api/v1/order/all`,
-        {
-          headers: {
-            Authorization: `Bearer ${jwtToken}`,
-            "Content-Type": "application/json",
-          },
-        }
-      )
-
-      if (!res.ok) {
-        // console.error("Failed to fetch orders")
-        if (!silent) setOrders([])
-        return
-      }
-
-      const data = await res.json()
+      const data = await apiFetch<{ orders?: Order[] }>('/order/all')
 
       // Handle both cases: empty array or orders array
       const next: Order[] = Array.isArray(data.orders) ? data.orders
@@ -132,8 +117,8 @@ export default function DashboardPage() {
       setOrders(next)
       setTableRerender(false);
     } catch (err) {
-      console.error(err)
-      if (!silent) setOrders([])
+      // Background polls keep showing the last good data
+      console.error("Failed to fetch orders", err)
     } finally {
       if (!silent) setLoading(false)
     }
@@ -150,13 +135,22 @@ export default function DashboardPage() {
       fetchOrders(true)
       fetchWallet()
     }, ORDER_POLL_MS)
-    return () => clearInterval(id)
+    // Catch up straight away when the user comes back to the tab
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return
+      fetchOrders(true)
+      fetchWallet()
+    }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      clearInterval(id)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
   }, [jwtToken, fetchOrders, fetchWallet])
 
 
   return (
     <>
-      {/* <BackgroundEffects /> */}
       <Navbar
         openSymbols={openSymbols}
         activeSymbol={selectedSymbol}
@@ -170,30 +164,39 @@ export default function DashboardPage() {
           is separated by the same 8px gap. */}
       <main className="relative z-10 flex h-dvh gap-2 overflow-hidden px-2 pb-2 pt-14">
         {/* Left Sidebar - Instruments Panel */}
-        <InstrumentsPanel
-          selectedSymbol={selectedSymbol}
-          setSelectedSymbol={setSelectedSymbol}
-        />
+        <ErrorBoundary label="The watchlist" className="w-80 shrink-0">
+          <InstrumentsPanel
+            selectedSymbol={selectedSymbol}
+            setSelectedSymbol={setSelectedSymbol}
+          />
+        </ErrorBoundary>
 
         {/* Middle - Chart Area */}
         <div className="flex min-w-0 flex-1 flex-col gap-2">
           {/* Top - Chart */}
           <div className="min-h-0 flex-1 rounded-lg border border-gray-800 bg-[#1a1d2e] p-4">
-            <CandleChart selectedSymbol={selectedSymbol || DEFAULT_SYMBOL} />
+            <ErrorBoundary label="The chart" className="h-full border-0">
+              <CandleChart selectedSymbol={selectedSymbol || DEFAULT_SYMBOL} />
+            </ErrorBoundary>
           </div>
 
           {/* Bottom - Order Tabs: about a third of the height, capped both ways */}
           <div className="h-[clamp(200px,32vh,320px)] shrink-0">
-            <OrderTabs orders={orders} setOrders={setOrders} loading={loading} />
+            <ErrorBoundary label="The orders table" className="h-full">
+              <OrderTabs orders={orders} setOrders={setOrders} loading={loading} />
+            </ErrorBoundary>
           </div>
         </div>
 
         {/* Right Sidebar - Order Placing Panel */}
-        <OrderPlacingPanel
-          setOrders={setOrders}
-          selectedSymbol={selectedSymbol}
-          setTableRerender={setTableRerender}
-        />
+        <ErrorBoundary label="The order panel" className="w-80 shrink-0">
+          <OrderPlacingPanel
+            setOrders={setOrders}
+            selectedSymbol={selectedSymbol}
+            setTableRerender={setTableRerender}
+            walletBalance={walletBalance}
+          />
+        </ErrorBoundary>
       </main>
     </>
   )

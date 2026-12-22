@@ -1,5 +1,7 @@
 'use client'
 import { useState } from 'react'
+import { toast } from 'sonner'
+import { apiFetch, errorMessage, setToken } from '@/lib/api'
 import { Eye, EyeOff, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -8,8 +10,6 @@ import AuthLayout from '@/components/authLayout'
 import BackgroundEffects from '@/components/BackgroundEffects'
 import Navbar from "@/components/navbar";
 import { useRouter } from "next/navigation";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE;
 
 export default function SignupPage() {
   const [showPassword, setShowPassword] = useState(false);
@@ -20,39 +20,34 @@ export default function SignupPage() {
   
   const router = useRouter();
   // Password validation states
-  const hasLength = password.length >= 8 && password.length <= 15
+  // Same rules as the backend (backend/src/schemas/user_schema.ts)
+  const hasLength = password.length >= 8 && password.length <= 64
   const hasUpperLower = /[a-z]/.test(password) && /[A-Z]/.test(password)
   const hasNumber = /\d/.test(password)
-  const hasSpecial = /[!@#$%^&*(),.?":{}|<>]/.test(password)
+  const hasSpecial = /[^A-Za-z0-9]/.test(password)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (isLoading) return
     setIsLoading(true);
-
-    try{
-      const response = await fetch(`${API_BASE}/api/v1/auth/signup`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, email, password })
-       });
-
-      const data = await response.json().catch(() => ({}));
-
-      if (!response.ok){
-      alert(data.message || "Sign up failed");
-      setIsLoading(false);
-      return
+    try {
+      const data = await apiFetch<{ token?: string }>('/auth/signup', {
+        method: 'POST',
+        body: { name, email, password },
+        auth: false,
+      })
+      toast.success("Account created", { description: "Your demo wallet starts with $10,000." })
+      // Signed in straight away when the API returns a token
+      if (data.token) {
+        setToken(data.token)
+        router.push("/dashboard")
+      } else {
+        router.push("/login")
       }
-
-      //  if (response.ok) console.log(data.message || "Signup successfully")
-      localStorage.setItem("token", data.token);
+    } catch (err) {
+      toast.error("Couldn't create your account", { description: errorMessage(err) });
       setIsLoading(false);
-      router.push("/login");
-    }catch(e){
-      console.error("Error signing up:", e);
-      alert("Network error. Please try again.");
     }
-
   }
 
   return (
@@ -63,12 +58,13 @@ export default function SignupPage() {
         <form onSubmit={handleSubmit} className="space-y-5">
 
           <div className="space-y-2">
-            <Label htmlFor="email" className="text-sm font-medium text-(--exness-text)">
+            <Label htmlFor="name" className="text-sm font-medium text-(--exness-text)">
               Your Name
             </Label>
             <Input
               id="name"
-              type="name"
+              type="text"
+              autoComplete="name"
               value={name}
               onChange={(e) => setName(e.target.value)}
               className="h-12 bg-white border-gray-300 text-white placeholder:text-gray-400 focus:border-gray-400 focus:ring-0"
@@ -84,6 +80,7 @@ export default function SignupPage() {
             <Input
               id="email"
               type="email"
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="h-12 bg-white border-gray-300 text-white placeholder:text-gray-400 focus:border-gray-400 focus:ring-0"
@@ -100,6 +97,7 @@ export default function SignupPage() {
               <Input
                 id="password"
                 type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="h-12 bg-white border-gray-300 text-white placeholder:text-gray-200 focus:border-gray-400 focus:ring-0 pr-10"
@@ -108,6 +106,7 @@ export default function SignupPage() {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 transition-colors"
               >
                 {showPassword ? (
@@ -123,7 +122,7 @@ export default function SignupPage() {
               <div className="flex items-center gap-2">
                 <div className={`h-1.5 w-1.5 rounded-full ${hasLength ? 'bg-green-500' : 'bg-gray-400'}`} />
                 <span className={hasLength ? 'text-gray-400' : 'text-gray-500'}>
-                  Between 8-15 characters
+                  Between 8-64 characters
                 </span>
                 {password.length > 0 && (
                   <span className="ml-auto text-gray-500">{password.length}</span>
@@ -154,7 +153,7 @@ export default function SignupPage() {
           <Button
             type="submit"
             className="w-full h-12 bg-[#FFD700] hover:bg-[#FFC700] text-black font-semibold text-base transition-colors"
-            disabled={!hasLength || !hasUpperLower || !hasNumber || !hasSpecial || !email || isLoading}
+            disabled={!hasLength || !hasUpperLower || !hasNumber || !hasSpecial || !email || name.trim().length < 2 || isLoading}
           >
             
             {isLoading ? (<><Loader2 className="w-5 h-5 animate-spin" />Registering...</>) : ('Register')}
@@ -176,7 +175,7 @@ export default function SignupPage() {
             type="button"
             variant="outline"
             className="w-full h-12 bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium border-gray-300"
-            onClick={() => console.log('Google sign up')}
+            onClick={() => toast.info("Google sign-up isn't available in this demo")}
           >
             <svg className="mr-2 h-5 w-5" viewBox="0 0 24 24">
               <path

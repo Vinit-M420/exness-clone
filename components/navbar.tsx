@@ -22,6 +22,8 @@ import {
 import { AllSymbols_Metadata } from '@/data/allsymbols'
 import { Globe, Plus, X, History, LayoutGrid, Settings, CircleUserRound, LogOut } from 'lucide-react'
 import Link from 'next/link'
+import { toast } from 'sonner'
+import { clearSession } from '@/lib/api'
 
 const poppins = Poppins({
   weight: ['600', '700'],
@@ -69,7 +71,7 @@ export default function Navbar({
   const [depositOpen, setDepositOpen] = useState(false)
 
   const handleLogout = () => {
-    localStorage.removeItem('token')
+    clearSession()
     router.push('/login')
   }
 
@@ -230,10 +232,7 @@ export default function Navbar({
                 <DropdownMenuItem
                     key={language.code}
                     className="cursor-pointer hover:bg-[rgba(255,213,79,0.1)] hover:text-amber-300 focus:bg-[rgba(255,213,79,0.1)] focus:text-amber-300 text-md h-8"
-                    onClick={() => {
-                    console.log(`Selected language: ${language.name}`)
-                    // Language switching logic will go here
-                    }}
+                    onClick={() => toast.info(`${language.name} isn't available yet`)}
                 >
                     {language.name}
                 </DropdownMenuItem>

@@ -13,6 +13,18 @@ import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, us
 import { arrayMove, SortableContext,  sortableKeyboardCoordinates, verticalListSortingStrategy,} from '@dnd-kit/sortable'
 import { updateWatchlistOnServer } from './funcs/updateWatchlistOnServer'
 import { usePriceStore } from './hooks/usePriceStoreHook';
+import { toast } from 'sonner'
+import { apiFetch, getToken } from '@/lib/api'
+
+// Saves the new order; on failure tells the user (their local order stays)
+async function persist(list: SymbolType[]) {
+  try {
+    await updateWatchlistOnServer(list)
+  } catch (err) {
+    console.error("Failed to save watchlist", err)
+    toast.error("Couldn't save your watchlist", { description: "Your changes will be lost on reload" })
+  }
+}
 
 type InstrumentsPanelProps = {
   selectedSymbol: string | null
@@ -30,34 +42,19 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
   const prevSymbolsRef = useRef<string[]>([]);
 
   useEffect(() => {
-    const token = localStorage.getItem("token");
-    setJwtToken(token);
+    setJwtToken(getToken());
   }, [])
 
   useEffect(() => {
     const fetchWatchlist = async () => {
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_API_BASE}/api/v1/user/watchlist`,
-          {
-            method: "GET",
-            headers: { Authorization: `Bearer ${jwtToken}`, 'Content-Type': "application/json"},
-          }
-        );
-
-        if (!res.ok) {
-          // console.log("res:" , res);
-          setLoading(false);
-          return;
-        }
-
-        const data = await res.json();
-        const sorted = data.symbolList.sort(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (a: any, b: any) => a.orderIndex - b.orderIndex
-        );
-        setSymbols(sorted);
-
-
+        const data = await apiFetch<{ symbolList?: { symbol: string; orderIndex: number }[] }>('/user/watchlist')
+        const list = [...(data.symbolList ?? [])].sort((a, b) => a.orderIndex - b.orderIndex)
+        // The API stores symbols only; names/types come from the shared list
+        setSymbols(list.map((item) => ({
+          ...(AllSymbols_Metadata.find((m) => m.symbol === item.symbol) ?? { name: item.symbol, type: '' }),
+          symbol: item.symbol,
+        })));
       } catch (err) {
         console.error("Failed to fetch watchlist", err);
       } finally {
@@ -65,7 +62,7 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
       }
     };
 
-    if (jwtToken) fetchWatchlist();   
+    if (jwtToken) fetchWatchlist();
   }, [jwtToken]);
 
 
@@ -76,17 +73,12 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
       setSymbols((items) => {
         const oldIndex = items.findIndex((item) => item.symbol === active.id)
         const newIndex = items.findIndex((item) => item.symbol === over.id)
-        const reordered =  arrayMove(items, oldIndex, newIndex)
+        const reordered = arrayMove(items, oldIndex, newIndex)
+        void persist(reordered)
         return reordered;
       })
     }
   }
-
-  useEffect(() => {
-    if (jwtToken && symbols.length > 0) {
-      updateWatchlistOnServer(symbols, jwtToken);
-    }
-  }, [jwtToken, symbols]);
 
   useEffect(() => {
     const watchlistSymbols = symbols.map(s => s.symbol);
@@ -119,19 +111,11 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
 
   }, [symbols, selectedSymbol, subscribe, unsubscribe]);
 
-  const handleSelectSymbol = (symbol: string) => {
-    subscribe(symbol);
-  };
-
   const handleDelete = async (symbolToDelete: string) => {
     // Optimistic UI update
     setSymbols(prev => prev.filter(s => s.symbol !== symbolToDelete));
 
-    // Update server
-    if (jwtToken) {
-      const updated = symbols.filter(s => s.symbol !== symbolToDelete);
-      await updateWatchlistOnServer(updated, jwtToken);
-    }
+    if (jwtToken) await persist(symbols.filter(s => s.symbol !== symbolToDelete));
   }
 
   // Filter symbols based on search query
@@ -161,10 +145,7 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
     const updated = [...symbols, symbol];
     setSymbols(updated);
 
-    if (jwtToken) 
-      await updateWatchlistOnServer(updated, jwtToken);
-
-    subscribe(symbol.symbol);   // ✅ clean call
+    if (jwtToken) await persist(updated);
 
     setOpen(false);
     setSearchQuery("");
@@ -238,7 +219,10 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
                             value={symbol.symbol + ' ' + symbol.name}
                             className="group flex items-center justify-between px-3 py-2 aria-selected:bg-[#1a1d2e] cursor-pointer"
                             onSelect={() => {
-                              // addSymbolToList(symbol)
+                              // Enter / click opens the instrument on the chart
+                              setSelectedSymbol(symbol.symbol)
+                              setOpen(false)
+                              setSearchQuery('')
                             }}
                           >
                             <div className="flex flex-col flex-1 min-w-0">
@@ -265,7 +249,6 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
                                 onClick={(e) => {
                                   e.stopPropagation()
                                   setSelectedSymbol(symbol.symbol);
-                                  handleSelectSymbol(symbol.symbol)
                                   // orderSymbolSubscription({symbol: symbol.symbol, wsRef: wsRef})
                                 }}
                                 className="p-1.5 rounded hover:bg-gray-700 text-gray-400 hover:text-green-400 transition-colors"
