@@ -1,124 +1,79 @@
-import { useEffect, useRef, useState, useCallback } from "react";
-import { deriveSignal } from '../funcs/deriveSignal'
-import { deriveAsk, deriveBid } from '../funcs/deriveAskBid';
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { Ticker } from "@/types/tickerType";
-import { LatestSymbol } from "@/types/symbolType";
+import { getPriceFeed, type CandleMessage, type FeedStatus } from "@/lib/priceFeed";
 
-export function usePriceStore() {
-  const wsRef = useRef<WebSocket | null>(null);
-  // Symbols subscribed via subscribe(), re-sent on every (re)connect
-  const subscribedRef = useRef<Set<string>>(new Set());
+// React bindings for the shared price feed (lib/priceFeed.ts). All of these
+// share one WebSocket; symbols are streamed while at least one mounted
+// component retains them.
 
-  const [tickers, setTickers] = useState<Record<string, Ticker>>({});
+/**
+ * Live tickers for every streamed symbol. `symbols` are retained while the
+ * component is mounted; `subscribe`/`unsubscribe` retain/release more
+ * imperatively (released automatically on unmount).
+ */
+export function usePriceStore(symbols?: readonly string[]) {
+  const feed = getPriceFeed();
+  const tickers = useSyncExternalStore(feed.subscribeTickers, feed.getTickers, feed.getServerTickers);
+  useRetain(symbols);
 
-  useEffect(() => {
-    let cancelled = false;
-    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
-    let reconnectDelay = 1000; // exponential backoff: 1s -> 30s cap
-
-    const connect = () => {
-      if (cancelled) return;
-
-      const ws = new WebSocket(`${process.env.NEXT_PUBLIC_WS_API_BASE}`);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        console.log("Connected to backend WS");
-        reconnectDelay = 1000;
-
-        for (const symbol of subscribedRef.current) {
-          ws.send(JSON.stringify({ type: "subscribe", symbol }));
-        }
-      };
-
-      ws.onmessage = (event) => {
-        if (typeof event.data !== "string") return;
-
-        try {
-          const tick = JSON.parse(event.data);
-          // console.log("tick: ", tick)
-          if (tick.type !== "trade" || !Array.isArray(tick.data)) return;
-
-          const latestPerSymbol: Record<string, LatestSymbol> = {};
-
-          for (const trade of tick.data) {
-            latestPerSymbol[trade.s] = trade;
-          }
-
-          setTickers((prev) => {
-            const updated = { ...prev };
-
-            for (const symbol in latestPerSymbol) {
-              const trade = latestPerSymbol[symbol];
-              const previous = prev[symbol];
-              const signal = deriveSignal(previous?.price, trade.p);
-
-              // EMA of recent tick direction (buy=1, sell=0) as a lightweight
-              // stand-in for real order-book depth, which isn't available
-              // from a trade-tick feed. Neutral ticks leave it unchanged.
-              const prevRatio = previous?.buyRatio ?? 0.5;
-              const alpha = 0.1;
-              const buyRatio =
-                signal === "buy" ? prevRatio * (1 - alpha) + alpha
-                : signal === "sell" ? prevRatio * (1 - alpha)
-                : prevRatio;
-
-              updated[symbol] = {
-                symbol: symbol,
-                price: trade.p,
-                timestamp: trade.t,
-                signal,
-                ask: deriveAsk(trade.p, symbol),
-                bid: deriveBid(trade.p, symbol),
-                buyRatio,
-              };
-            }
-
-            return updated;
-          });
-
-        } catch (err) {
-          console.error("WS parse error:", err);
-        }
-      };
-
-      ws.onclose = () => {
-        console.log("Disconnected from backend WS");
-        if (!cancelled) {
-          reconnectTimeout = setTimeout(connect, reconnectDelay);
-          reconnectDelay = Math.min(reconnectDelay * 2, 30000);
-        }
-      };
-    };
-
-    connect();
-
-    return () => {
-      cancelled = true;
-      if (reconnectTimeout) clearTimeout(reconnectTimeout);
-      wsRef.current?.close();
-    };
-  }, []);
-
+  const owned = useRef(new Map<string, () => void>());
   const subscribe = useCallback((symbol: string) => {
-    subscribedRef.current.add(symbol);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: "subscribe",
-        symbol,
-      }));
-    }
+    if (!owned.current.has(symbol)) owned.current.set(symbol, getPriceFeed().retain(symbol));
   }, []);
-
   const unsubscribe = useCallback((symbol: string) => {
-    subscribedRef.current.delete(symbol);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({
-        type: "unsubscribe",
-        symbol,
-      }));
-    }
+    owned.current.get(symbol)?.();
+    owned.current.delete(symbol);
+  }, []);
+  useEffect(() => {
+    const map = owned.current;
+    return () => {
+      map.forEach((release) => release());
+      map.clear();
+    };
   }, []);
 
   return { tickers, subscribe, unsubscribe };
+}
+
+/** Live ticker for one symbol; re-renders only when that symbol ticks. */
+export function useTicker(symbol: string | null | undefined): Ticker | undefined {
+  const feed = getPriceFeed();
+  const ticker = useSyncExternalStore(
+    feed.subscribeTickers,
+    () => (symbol ? feed.getTickers()[symbol] : undefined),
+    () => undefined
+  );
+  useRetain(symbol ? [symbol] : undefined);
+  return ticker;
+}
+
+export function useFeedStatus(): FeedStatus {
+  const feed = getPriceFeed();
+  return useSyncExternalStore(feed.subscribeStatus, feed.getStatus, feed.getServerStatus);
+}
+
+/** Calls `onCandle` for each live candle update of `symbol`. */
+export function useCandleStream(symbol: string | null | undefined, onCandle: (msg: CandleMessage) => void) {
+  const handler = useRef(onCandle);
+  useEffect(() => { handler.current = onCandle; });
+  useEffect(() => {
+    if (!symbol) return;
+    const feed = getPriceFeed();
+    const release = feed.retain(symbol);
+    const off = feed.onCandle(symbol, (msg) => handler.current(msg));
+    return () => {
+      off();
+      release();
+    };
+  }, [symbol]);
+}
+
+function useRetain(symbols?: readonly string[]) {
+  const key = symbols?.filter(Boolean).join("|") ?? "";
+  useEffect(() => {
+    if (!key) return;
+    const feed = getPriceFeed();
+    const releases = key.split("|").map((s) => feed.retain(s));
+    return () => releases.forEach((release) => release());
+  }, [key]);
 }

@@ -22,6 +22,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Command, CommandEmpty, CommandGroup, CommandItem, CommandList } from '@/components/ui/command'
 import { AllSymbols_Metadata } from '@/data/allsymbols'
+import { useCandleStream, useFeedStatus } from './hooks/usePriceStoreHook'
 
 interface CandlestickChartProps {
   selectedSymbol: string | null
@@ -106,10 +107,8 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
   const candlestickSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const smaSeriesRef = useRef<Record<number, ISeriesApi<'Line'> | null>>({})
   const overlaySeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
-  const wsRef = useRef<WebSocket | null>(null)
 
   const [chartData, setChartData] = useState<ChartDataType[]>([])
-  const [isConnected, setIsConnected] = useState(false)
   const [isLoadingHistory, setIsLoadingHistory] = useState(false)
   const [chartError, setChartError] = useState<string | null>(null)
 
@@ -233,129 +232,65 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
   }, [selectedSymbol, timeframeMinutes])
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  // STEP 2: Connect to WebSocket for Real-time Candle Updates
+  // STEP 2: Real-time candle updates from the shared price feed
+  // (one WebSocket for the whole dashboard - see lib/priceFeed.ts)
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  const feedStatus = useFeedStatus()
+  const isConnected = feedStatus === 'open'
+
+  useCandleStream(selectedSymbol, (candleMsg) => {
+    const bucketTime = Math.floor(
+      bucketTimeMs(candleMsg.candle.time, timeframeRef.current) / 1000
+    ) as UTCTimestamp
+
+    setChartData((prev) => {
+      if (prev.length === 0) {
+        renderModeRef.current = 'full'
+        return [{
+          time: bucketTime,
+          open: candleMsg.candle.open,
+          high: candleMsg.candle.high,
+          low: candleMsg.candle.low,
+          close: candleMsg.candle.close,
+        }]
+      }
+
+      const last = prev[prev.length - 1]
+      if (bucketTime > last.time) {
+        renderModeRef.current = 'incremental'
+        return [...prev, {
+          time: bucketTime,
+          open: candleMsg.candle.open,
+          high: candleMsg.candle.high,
+          low: candleMsg.candle.low,
+          close: candleMsg.candle.close,
+        }]
+      } else if (bucketTime === last.time) {
+        // Roll this 1-minute tick into the current higher-timeframe
+        // bucket instead of replacing it outright.
+        renderModeRef.current = 'incremental'
+        const updated = [...prev]
+        updated[updated.length - 1] = {
+          time: last.time,
+          open: last.open,
+          high: Math.max(last.high, candleMsg.candle.high),
+          low: Math.min(last.low, candleMsg.candle.low),
+          close: candleMsg.candle.close,
+        }
+        return updated
+      } else {
+        // Stale/out-of-order update for a time before the last known
+        // bucket - lightweight-charts requires strictly ascending
+        // timestamps, so drop it instead of corrupting the series.
+        console.warn('⏮️ Ignoring out-of-order candle update:', candleMsg.candle)
+        return prev
+      }
+    })
+  })
+
+  // A different symbol starts from an empty series until its history loads
   useEffect(() => {
-    if (!selectedSymbol) {
-      return
-    }
-
-    let cancelled = false
-    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null
-
-    const connect = () => {
-      if (cancelled) return
-
-      console.log(`🔌 Connecting to WebSocket for ${selectedSymbol}`)
-      const ws = new WebSocket(`${process.env.NEXT_PUBLIC_WS_API_BASE}`)
-      wsRef.current = ws
-
-      ws.onopen = () => {
-        console.log('✅ WebSocket connected')
-        setIsConnected(true)
-
-        ws.send(JSON.stringify({
-          type: 'subscribe',
-          symbol: selectedSymbol
-        }))
-        console.log(`📡 Subscribed to ${selectedSymbol}`)
-      }
-
-      ws.onmessage = onMessage
-
-      ws.onerror = (error) => {
-        console.error('❌ WebSocket error:', error)
-        setIsConnected(false)
-      }
-
-      ws.onclose = () => {
-        console.log('🔌 WebSocket disconnected')
-        setIsConnected(false)
-        if (!cancelled) {
-          reconnectTimeout = setTimeout(connect, 2000)
-        }
-      }
-    }
-
-    const onMessage = (event: MessageEvent) => {
-      try {
-        const message = JSON.parse(event.data)
-
-        if (message.type !== 'candle') return
-        const candleMsg = message as CandleMessage
-        if (candleMsg.symbol !== selectedSymbol) return
-
-        const bucketTime = Math.floor(
-          bucketTimeMs(candleMsg.candle.time, timeframeRef.current) / 1000
-        ) as UTCTimestamp
-
-        setChartData((prev) => {
-          if (prev.length === 0) {
-            renderModeRef.current = 'full'
-            return [{
-              time: bucketTime,
-              open: candleMsg.candle.open,
-              high: candleMsg.candle.high,
-              low: candleMsg.candle.low,
-              close: candleMsg.candle.close,
-            }]
-          }
-
-          const last = prev[prev.length - 1]
-          if (bucketTime > last.time) {
-            renderModeRef.current = 'incremental'
-            return [...prev, {
-              time: bucketTime,
-              open: candleMsg.candle.open,
-              high: candleMsg.candle.high,
-              low: candleMsg.candle.low,
-              close: candleMsg.candle.close,
-            }]
-          } else if (bucketTime === last.time) {
-            // Roll this 1-minute tick into the current higher-timeframe
-            // bucket instead of replacing it outright.
-            renderModeRef.current = 'incremental'
-            const updated = [...prev]
-            updated[updated.length - 1] = {
-              time: last.time,
-              open: last.open,
-              high: Math.max(last.high, candleMsg.candle.high),
-              low: Math.min(last.low, candleMsg.candle.low),
-              close: candleMsg.candle.close,
-            }
-            return updated
-          } else {
-            // Stale/out-of-order update for a time before the last known
-            // bucket - lightweight-charts requires strictly ascending
-            // timestamps, so drop it instead of corrupting the series.
-            console.warn('⏮️ Ignoring out-of-order candle update:', candleMsg.candle)
-            return prev
-          }
-        })
-      } catch (err) {
-        console.error('❌ Error parsing WebSocket message:', err)
-      }
-    }
-
-    connect()
-
-    return () => {
-      cancelled = true
-      if (reconnectTimeout) clearTimeout(reconnectTimeout)
-
-      const ws = wsRef.current
-      if (ws) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({
-            type: 'unsubscribe',
-            symbol: selectedSymbol
-          }))
-          console.log(`📴 Unsubscribed from ${selectedSymbol}`)
-        }
-        ws.close()
-      }
-      setChartData([])
-    }
+    return () => setChartData([])
   }, [selectedSymbol])
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -601,9 +536,9 @@ export default function CandleChart({ selectedSymbol }: CandlestickChartProps) {
         {/* Status Indicators */}
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
-            <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`} />
+            <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : feedStatus === 'reconnecting' ? 'bg-amber-500 animate-pulse' : 'bg-gray-500'}`} />
             <span className="text-xs text-gray-400">
-              {isConnected ? 'Live' : 'Disconnected'}
+              {isConnected ? 'Live' : feedStatus === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}
             </span>
           </div>
 
