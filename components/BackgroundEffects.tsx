@@ -21,7 +21,7 @@ export default function BackgroundEffects() {
   return (
     <>
       {/* Grid Background */}
-      <div 
+      <div
         className="fixed top-0 left-0 w-full h-full pointer-events-none z-0 animate-[gridMove_20s_linear_infinite]"
         style={{
           background: `
@@ -30,20 +30,22 @@ export default function BackgroundEffects() {
           `,
           backgroundSize: '50px 50px'
         }}
+        suppressHydrationWarning
       />
-      
+
       {/* Glow Orb 1 */}
-      <div 
+      <div
         data-glow-orb
         className="fixed -top-50 -right-50 w-150 h-150 rounded-full opacity-15 pointer-events-none z-0 transition-transform duration-300 ease-out animate-[float_15s_ease-in-out_infinite]"
         style={{
           background: 'var(--exness-gold)',
           filter: 'blur(100px)'
         }}
+        suppressHydrationWarning
       />
-      
+
       {/* Glow Orb 2 */}
-      <div 
+      <div
         data-glow-orb
         className="fixed -bottom-50 -left-50 w-150 h-150 rounded-full opacity-15 pointer-events-none z-0 transition-transform duration-300 ease-out"
         style={{
@@ -51,6 +53,7 @@ export default function BackgroundEffects() {
           filter: 'blur(100px)',
           animation: 'float 20s ease-in-out infinite reverse'
         }}
+        suppressHydrationWarning
       />
     </>
   )

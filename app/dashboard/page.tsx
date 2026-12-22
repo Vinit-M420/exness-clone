@@ -19,22 +19,12 @@ export default function DashboardPage() {
   // const [tickers, setTickers] = useState<Record<string, Ticker>>({});
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(false);
-  const [openSymbols, setOpenSymbols] = useState<string[]>(() => {
-    if (typeof window !== "undefined") {
-      try {
-        const raw = localStorage.getItem("openSymbols");
-        if (raw) return JSON.parse(raw);
-      } catch {
-        // ignore malformed saved tabs
-      }
-    }
-    return [];
-  });
-  // Start on the last open tab (or BTC, which the chart shows by default) so the
-  // order panel always has a symbol and live prices instead of "-"
-  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(
-    () => openSymbols[openSymbols.length - 1] ?? DEFAULT_SYMBOL
-  );
+  // Saved tabs live in localStorage, which the server render can't see. Start
+  // from the same empty state the server rendered and restore after hydration,
+  // otherwise React throws away the server HTML on every visit (hydration mismatch).
+  const [openSymbols, setOpenSymbols] = useState<string[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [tabsRestored, setTabsRestored] = useState(false);
   const [walletBalance, setWalletBalance] = useState<{ balance: string; currency: string } | null>(null);
   const [tableRerender, setTableRerender] = useState(false);
   const [jwtToken] = useState<string | null>(() => {
@@ -43,16 +33,34 @@ export default function DashboardPage() {
     return null;
   });
 
+  // Restore saved tabs once mounted, and start on the last one (or BTC, which
+  // the chart shows by default) so the order panel always has a symbol.
+  useEffect(() => {
+    let saved: string[] = [];
+    try {
+      const raw = localStorage.getItem("openSymbols");
+      if (raw) saved = JSON.parse(raw);
+    } catch {
+      // ignore malformed saved tabs
+    }
+    setOpenSymbols(saved);
+    setSelectedSymbol(saved[saved.length - 1] ?? DEFAULT_SYMBOL);
+    setTabsRestored(true);
+  }, []);
+
   // Keep whatever symbol is currently selected as an open tab.
   useEffect(() => {
+    if (!tabsRestored) return;
     if (selectedSymbol && !openSymbols.includes(selectedSymbol)) {
       setOpenSymbols((prev) => [...prev, selectedSymbol]);
     }
-  }, [selectedSymbol, openSymbols]);
+  }, [tabsRestored, selectedSymbol, openSymbols]);
 
+  // Don't persist until restored, or the initial [] would wipe the saved tabs
   useEffect(() => {
+    if (!tabsRestored) return;
     localStorage.setItem("openSymbols", JSON.stringify(openSymbols));
-  }, [openSymbols]);
+  }, [tabsRestored, openSymbols]);
 
   const fetchWallet = useCallback(async () => {
     if (!jwtToken) return;
