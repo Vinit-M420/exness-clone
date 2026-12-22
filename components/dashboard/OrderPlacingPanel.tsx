@@ -75,6 +75,10 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
   // synchronously (state updates aren't visible until the next render).
   const [isSubmitting, setIsSubmitting] = useState(false)
   const submittingRef = useRef(false)
+  // Idempotency key of an order whose outcome is unknown (the response was
+  // lost). Retrying the *same* order reuses it, so the server returns the
+  // order it already made instead of opening a second one.
+  const unconfirmedRef = useRef<{ key: string; fingerprint: string } | null>(null)
 
   const orderBody = (side: 'BUY' | 'SELL') => ({
     symbol: selectedSymbol,
@@ -95,14 +99,19 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
     setIsSubmitting(true);
 
     const isMarket = orderType === 'Market'
+    const path = isMarket ? '/order/market' : '/order/limit'
+    const body = orderBody(side)
+    const fingerprint = JSON.stringify([path, body])
+    const key = unconfirmedRef.current?.fingerprint === fingerprint
+      ? unconfirmedRef.current.key
+      : crypto.randomUUID()
+    unconfirmedRef.current = null
     const what = `${side === 'BUY' ? 'Buy' : 'Sell'} ${volume} ${displaySymbol(selectedSymbol)}`
     try {
-      // One key per order attempt - the backend returns the existing order
-      // instead of creating a duplicate if the same key arrives twice
-      const data = await apiFetch<{ order?: unknown }>(isMarket ? '/order/market' : '/order/limit', {
+      const data = await apiFetch<{ order?: unknown }>(path, {
         method: 'POST',
-        body: orderBody(side),
-        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body,
+        headers: { 'Idempotency-Key': key },
       })
       const duplicate = !!data.order
       toast.success(duplicate ? "Order already placed" : isMarket ? "Market order placed" : "Limit order placed", {
@@ -111,8 +120,14 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender, wa
       setTableRerender(true);
     } catch (err) {
       console.error("Order failed:", err)
-      if (err instanceof ApiError && err.status === 0) {
-        toast.error(isMarket ? "Order failed" : "Limit order failed", { description: "Network error - please try again" })
+      if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
+        // The order may or may not exist: keep the key for a retry of the
+        // same order, and refresh the table so the user can check
+        unconfirmedRef.current = { key, fingerprint }
+        setTableRerender(true);
+        toast.error(isMarket ? "Order failed" : "Limit order failed", {
+          description: "We couldn't confirm the order - check your open positions before retrying",
+        })
       } else if (!(err instanceof ApiError && err.status === 401)) {
         toast.error(isMarket ? "Order rejected" : "Limit order rejected", { description: orderErrorText(err) })
       }
