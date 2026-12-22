@@ -106,7 +106,7 @@ export function SortableRow({ item, ticker, onDelete, setSelectedSymbol }: Sorta
 
       {/* Bid */}
       <TableCell className="px-1 py-2 w-[27%]">
-        <div className={`flex items-center justify-end text-xs font-mono ${item.signal ? 'text-green-400' : 'text-red-400'} ${item.signal ? 'bg-green-500/10' : 'bg-red-500/10'} px-2 rounded`}>
+        <div className={`flex items-center justify-end text-xs font-mono ${ticker?.signal === 'sell' ? 'text-red-400 bg-red-500/10' : ticker?.signal === 'buy' ? 'text-green-400 bg-green-500/10' : 'text-gray-300 bg-gray-500/10'} transition-colors px-2 rounded`}>
           {ticker?.bid !== undefined ? formatPrice(ticker.bid) : "-"}
         </div>
       </TableCell>

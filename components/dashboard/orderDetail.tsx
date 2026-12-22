@@ -11,6 +11,7 @@ import {
   AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, } from '@/components/ui/alert-dialog'
 import { TPSLInput } from '../TPSLinput'
+import { formatPrice } from './funcs/deriveAskBid'
 
 type OrderTabs = "Open" | "Pending" | "Closed"
 
@@ -21,7 +22,8 @@ interface OrderDetailsModalProps {
   onUpdate: (orderId: string, updates: { stopLoss?: string; takeProfit?: string; triggerPrice?: string }) => Promise<void>
   onCloseOrder: (orderId: string) => Promise<void>
   onDelete: (orderId: string) => Promise<void>
-  orderTab: OrderTabs
+  // No longer needed - the order's own status decides what's editable
+  orderTab?: OrderTabs
 }
 
 export function OrderDetailsModal({
@@ -31,7 +33,6 @@ export function OrderDetailsModal({
   onUpdate,
   onCloseOrder,
   onDelete,
-  orderTab
 }: OrderDetailsModalProps) {
   const [stopLoss, setStopLoss] = useState('')
   const [takeProfit, setTakeProfit] = useState('')
@@ -54,10 +55,11 @@ export function OrderDetailsModal({
   const handleUpdate = async () => {
     setLoading(true)
     try {
+      // Empty SL/TP fields clear the level; the trigger only applies while pending
       await onUpdate(order.id, {
-        ...(stopLoss && { stopLoss }),
-        ...(takeProfit && { takeProfit }),
-        // ...(triggerPrice && order.status === 'pending' && { triggerPrice }),
+        stopLoss,
+        takeProfit,
+        ...(order.status === 'pending' && triggerPrice && { triggerPrice }),
       })
       onClose()
     } catch (error) {
@@ -93,8 +95,10 @@ export function OrderDetailsModal({
     }
   }
 
-  const formatDate = (dateString: string) => {
+  const formatDate = (dateString: string | null | undefined) => {
+    if (!dateString) return '-'
     const date = new Date(dateString)
+    if (Number.isNaN(date.getTime())) return '-'
     return date.toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -167,14 +171,14 @@ export function OrderDetailsModal({
                 <div>
                   <label className="text-xs text-gray-500 block mb-1">Trigger Price</label>
                   <div className="text-sm font-mono text-gray-300">
-                    {Number(order.triggerPrice).toFixed(2)}
+                    {formatPrice(Number(order.triggerPrice))}
                   </div>
                 </div>
               ) : order.entryPrice ? (
                 <div>
                   <label className="text-xs text-gray-500 block mb-1">Entry Price</label>
                   <div className="text-sm font-mono text-gray-300">
-                    {Number(order.entryPrice).toFixed(2)}
+                    {formatPrice(Number(order.entryPrice))}
                   </div>
                 </div>
               ) : null}
@@ -184,7 +188,7 @@ export function OrderDetailsModal({
                 <div>
                   <label className="text-xs text-gray-500 block mb-1">Exit Price</label>
                   <div className="text-sm font-mono text-gray-300">
-                    {Number(order.exitPrice).toFixed(2)}
+                    {formatPrice(Number(order.exitPrice))}
                   </div>
                 </div>
               )}
@@ -234,7 +238,7 @@ export function OrderDetailsModal({
             {/* Editable Fields for Open/Pending Orders */}
             {(order.status === 'open' || order.status === 'pending') && (
               <div className="space-y-4 pt-4 border-t border-gray-700">
-                {orderTab === 'Pending' && (
+                {order.status === 'pending' && (
                   <TPSLInput
                     label="Trigger Price"
                     value={triggerPrice}

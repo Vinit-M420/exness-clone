@@ -13,6 +13,22 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Order } from "@/types/orderInterface"
 import { OrderDetailsModal } from "./orderDetail"
 import { toast } from "sonner"
+import { apiFetch, errorMessage } from "@/lib/api"
+import { usePriceStore } from "./hooks/usePriceStoreHook"
+import { formatPrice } from "./funcs/deriveAskBid"
+import { displaySymbol } from "./funcs/orderStatusToasts"
+
+// Unrealized P&L at the live price (the backend closes at this mid price)
+function livePnl(order: Order, price: number | undefined) {
+  if (price === undefined || order.entryPrice == null) return null
+  const entry = Number(order.entryPrice)
+  const lots = Number(order.lotSize)
+  return order.side === "buy" ? (price - entry) * lots : (entry - price) * lots
+}
+
+const fmtPnl = (n: number) => `${n >= 0 ? "+" : "-"}$${Math.abs(n).toFixed(2)}`
+const fmtPrice = (v: number | string | null | undefined) =>
+  v === null || v === undefined || v === "" ? "-" : formatPrice(Number(v))
 
 export type OrderTabs = "Open" | "Pending" | "Closed";
 
@@ -28,7 +44,22 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
   const [modalOpen, setModalOpen] = useState(false)
   const tabs: OrderTabs[] = ["Open", "Pending", "Closed"]
 
-  const jwtToken = typeof window !== 'undefined' ? localStorage.getItem('token') : null
+  // Live prices for every symbol with an open position
+  const openSymbols = useMemo(
+    () => [...new Set(orders.filter((o) => o.status === "open").map((o) => o.symbol))].sort(),
+    [orders]
+  )
+  const { tickers } = usePriceStore(openSymbols)
+  const totalPnl = useMemo(() => {
+    let total = 0
+    let any = false
+    for (const o of orders) {
+      if (o.status !== "open") continue
+      const pnl = livePnl(o, tickers[o.symbol]?.price)
+      if (pnl !== null) { total += pnl; any = true }
+    }
+    return any ? total : null
+  }, [orders, tickers])
 
   const filteredOrders = useMemo(() => {
     return orders.filter((order) => {
@@ -39,8 +70,10 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
     })
   }, [orders, orderTab])
 
-  const formatDate = (dateString: string) => {
+  const formatDate = (dateString: string | null | undefined) => {
+    if (!dateString) return "-"
     const date = new Date(dateString)
+    if (Number.isNaN(date.getTime())) return "-"
     return date.toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -54,77 +87,56 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
     setModalOpen(true)
   }
 
+  // PUT /order/edit replaces SL/TP (an empty field clears it) and, for a
+  // pending order, can move the trigger. Prices go over the wire as numbers.
   const handleUpdateOrder = async (
     orderId: string,
     updates: { stopLoss?: string; takeProfit?: string, triggerPrice?: string }
   ) => {
+    const num = (v?: string) => (v === undefined || v === "" ? null : Number(v))
     try {
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_BASE}/api/v1/order/edit/${orderId}`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${jwtToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(updates),
-        }
-      )
-
-      if (!res.ok) {
-        const error = await res.json()
-        console.log("Error response:", error);
-        throw new Error(error.message || 'Failed to update order')
-      }
+      const data = await apiFetch<{ order?: Order }>(`/order/edit/${orderId}`, {
+        method: 'PUT',
+        body: {
+          stopLoss: num(updates.stopLoss),
+          takeProfit: num(updates.takeProfit),
+          ...(updates.triggerPrice ? { triggerPrice: Number(updates.triggerPrice) } : {}),
+        },
+      })
       toast.success("Order updated")
-      // console.log(res);
-      // Update local state
       setOrders((prev) =>
-      prev.map((order) =>
-        order.id === orderId
-          ? {
+        prev.map((order) =>
+          order.id !== orderId ? order
+          : data.order ? { ...order, ...data.order }
+          : {
               ...order,
-              stopLoss: updates.stopLoss ? Number(updates.stopLoss) : order.stopLoss,
-              takeProfit: updates.takeProfit ? Number(updates.takeProfit) : order.takeProfit,
+              stopLoss: num(updates.stopLoss),
+              takeProfit: num(updates.takeProfit),
+              ...(updates.triggerPrice ? { triggerPrice: Number(updates.triggerPrice) } : {}),
             }
-          : order
+        )
       )
-    )
     } catch (error) {
       console.error('Update order error:', error)
-      toast.error("Couldn't update order", { description: error instanceof Error ? error.message : undefined })
+      toast.error("Couldn't update order", { description: errorMessage(error) })
       throw error
     }
   }
 
   const handleCloseOrder = async (orderId: string) => {
     try {
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_BASE}/api/v1/order/exit/${orderId}`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${jwtToken}`,
-            'Content-Type': 'application/json',
-          },
-        }
-      )
-
-      if (!res.ok) {
-        const error = await res.json()
-        throw new Error(error.message || 'Failed to close order')
-      }
-
-      // Update order status to closed
+      const data = await apiFetch<{ exitPrice?: number; pnl?: number }>(`/order/exit/${orderId}`, { method: 'PUT' })
       setOrders((prev) =>
         prev.map((order) =>
-          order.id === orderId ? { ...order, status: 'closed' } : order
+          order.id === orderId
+            ? { ...order, status: 'closed', exitPrice: data.exitPrice ?? order.exitPrice, pnl: data.pnl ?? order.pnl, closedAt: new Date().toISOString() }
+            : order
         )
       )
-      toast.success("Position closed")
+      toast.success("Position closed", data.pnl !== undefined ? { description: `P&L ${fmtPnl(data.pnl)}` } : undefined)
     } catch (error) {
       console.error('Close order error:', error)
-      toast.error("Couldn't close position", { description: error instanceof Error ? error.message : undefined })
+      toast.error("Couldn't close position", { description: errorMessage(error) })
       throw error
     }
   }
@@ -144,28 +156,12 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
 
   const handleDeleteOrder = async (orderId: string) => {
     try {
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_BASE}/api/v1/order/order/${orderId}`,
-        {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${jwtToken}`,
-            'Content-Type': 'application/json',
-          },
-        }
-      )
-
-      if (!res.ok) {
-        const error = await res.json()
-        throw new Error(error.message || 'Failed to delete order')
-      }
-
-      // Remove from local state
+      await apiFetch(`/order/order/${orderId}`, { method: 'DELETE' })
       setOrders((prev) => prev.filter((order) => order.id !== orderId))
       toast.success("Order cancelled")
     } catch (error) {
       console.error('Delete order error:', error)
-      toast.error("Couldn't cancel order", { description: error instanceof Error ? error.message : undefined })
+      toast.error("Couldn't cancel order", { description: errorMessage(error) })
       throw error
     }
   }
@@ -196,6 +192,14 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
           </div>
 
           <div className="flex items-center gap-2">
+            {orderTab === "Open" && totalPnl !== null && (
+              <span className="mr-2 text-xs text-gray-500">
+                Unrealized P&L{" "}
+                <span className={`font-mono font-medium tabular-nums ${totalPnl >= 0 ? "text-green-400" : "text-red-400"}`}>
+                  {fmtPnl(totalPnl)}
+                </span>
+              </span>
+            )}
             <Button variant="ghost" size="icon" className="h-8 w-8 text-gray-400 hover:text-gray-200 hover:bg-gray-800">
               <Settings className="h-4 w-4" />
             </Button>
@@ -290,7 +294,9 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
 
               <TableBody>
                 {filteredOrders.map((order) => {
-                  const pnlValue = order.pnl != null ? Number(order.pnl) : null
+                  const pnlValue = order.status === "open"
+                    ? livePnl(order, tickers[order.symbol]?.price)
+                    : order.pnl != null ? Number(order.pnl) : null
 
                   return (
                     <TableRow 
@@ -299,7 +305,7 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
                       onClick={() => handleRowClick(order)}
                     >
                       <TableCell className="font-medium text-gray-200">
-                        {order.symbol}
+                        {displaySymbol(order.symbol)}
                       </TableCell>
 
                       <TableCell className="text-gray-400 capitalize text-sm">
@@ -324,27 +330,27 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
                       
                       {orderTab === "Pending" && (    
                         <TableCell className="text-right font-mono text-sm text-gray-300">
-                          {order.triggerPrice ?? "-"}
+                          {fmtPrice(order.triggerPrice)}
                         </TableCell>
                       )}
                       
                       {orderTab !== "Pending" && (  
                         <TableCell className="text-right font-mono text-sm text-gray-300">
-                          {order.entryPrice ?? "-"}
+                          {fmtPrice(order.entryPrice)}
                         </TableCell>
                       )}
 
                       {orderTab === "Closed" && (
                         <TableCell className="text-right font-mono text-sm text-gray-300">
-                          {order.exitPrice ?? "-"}
+                          {fmtPrice(order.exitPrice)}
                         </TableCell>
                       )}
 
                       {orderTab !== "Pending" && (
                         <TableCell className="text-right font-mono text-sm font-medium">
                           {pnlValue != null ? (
-                            <span className={pnlValue >= 0 ? "text-green-400" : "text-red-400"}>
-                            {pnlValue >= 0 ? "+" : "-"}${Math.abs(pnlValue).toFixed(2)}
+                            <span className={`tabular-nums ${pnlValue >= 0 ? "text-green-400" : "text-red-400"}`}>
+                              {fmtPnl(pnlValue)}
                             </span>
                           ) : "-"}
                         </TableCell>
@@ -353,11 +359,11 @@ export default function OrderTabs({orders, setOrders, loading} : OrdersTabProps)
                       {orderTab !== "Closed" && (
                         <>
                           <TableCell className="text-right font-mono text-sm text-gray-400">
-                            {order.stopLoss != null ? Number(order.stopLoss).toFixed(2) : "-"}
+                            {fmtPrice(order.stopLoss)}
                           </TableCell>
 
                           <TableCell className="text-right font-mono text-sm text-gray-400">
-                            {order.takeProfit != null ? Number(order.takeProfit).toFixed(2) : "-"}
+                            {fmtPrice(order.takeProfit)}
                           </TableCell>
                         </>
                       )}

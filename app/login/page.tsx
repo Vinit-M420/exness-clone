@@ -1,6 +1,7 @@
 'use client'
-import { useState } from 'react'
-import Link from 'next/link'
+import { useEffect, useState } from 'react'
+import { toast } from 'sonner'
+import { apiFetch, errorMessage, getToken, isTokenExpired, setToken } from '@/lib/api'
 import { Eye, EyeOff, Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,8 +11,6 @@ import Navbar from '@/components/navbar'
 import BackgroundEffects from '@/components/BackgroundEffects'
 import { useRouter } from "next/navigation";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE;
-
 export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [email, setEmail] = useState('');
@@ -19,35 +18,34 @@ export default function LoginPage() {
   const [isLoading, setIsLoading] = useState(false);
   const router = useRouter();
 
+  useEffect(() => {
+    // Sent here by an expired session
+    if (new URLSearchParams(window.location.search).get('expired')) {
+      // Deferred: this effect runs before the root <Toaster> subscribes
+      setTimeout(() => toast.info('Your session expired', { description: 'Please log in again.' }), 0)
+      window.history.replaceState(null, '', '/login')
+      return
+    }
+    // Already logged in
+    const token = getToken()
+    if (token && !isTokenExpired(token)) router.replace('/dashboard')
+  }, [router])
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    // console.log('Login:', { email, password })
+    if (isLoading) return
     setIsLoading(true);
-
-    try{
-       const response = await fetch(`${API_BASE}/api/v1/auth/login`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, password })
-       });
-
-       const data = await response.json().catch(() => ({}));
-
-       if (!response.ok){
-        alert(data.message || "Login failed");
-        setIsLoading(false);
-        return
-       }
-
-      if (response.ok){
-      localStorage.setItem("token", data.token);
-      setIsLoading(false);
+    try {
+      const data = await apiFetch<{ token: string }>('/auth/login', {
+        method: 'POST',
+        body: { email, password },
+        auth: false,
+      })
+      setToken(data.token);
       router.push("/dashboard");
-      }
-    }
-    catch(e){
-      console.error("Error logging in:", e);
-      alert("Network error. Please try again.");
+    } catch (err) {
+      toast.error("Couldn't log in", { description: errorMessage(err) });
+      setIsLoading(false);
     }
   }
 
@@ -65,6 +63,7 @@ export default function LoginPage() {
             <Input
               id="email"
               type="email"
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="h-12 bg-white border-gray-300 text-white placeholder:text-gray-400 focus:border-gray-400 focus:ring-0"
@@ -81,6 +80,7 @@ export default function LoginPage() {
               <Input
                 id="password"
                 type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="h-12 bg-white border-gray-300 text-white placeholder:text-gray-400 focus:border-gray-400 focus:ring-0 pr-10"
@@ -89,6 +89,7 @@ export default function LoginPage() {
               <button
                 type="button"
                 onClick={() => setShowPassword(!showPassword)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 transition-colors"
               >
                 {showPassword ? (
@@ -126,7 +127,7 @@ export default function LoginPage() {
             type="button"
             variant="outline"
             className="w-full h-12 bg-gray-100 hover:bg-gray-200 text-gray-700 font-medium border-gray-300"
-            onClick={() => console.log('Google Log in')}
+            onClick={() => toast.info("Google sign-in isn't available in this demo")}
           >
             <svg className="mr-2 h-5 w-5" viewBox="0 0 24 24">
               <path
@@ -149,15 +150,6 @@ export default function LoginPage() {
             Google
           </Button>
 
-          {/* Forgot Password Link */}
-          <div className="text-center">
-            <Link
-              href="/forgot-password"
-              className="text-sm text-blue-500 hover:text-blue-400 transition-colors"
-            >
-              I forgot my password
-            </Link>
-          </div>
         </form>
       </AuthLayout>
     </>
