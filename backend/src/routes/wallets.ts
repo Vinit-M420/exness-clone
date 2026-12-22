@@ -1,3 +1,4 @@
+import { config } from "../config";
 import { db } from "../db";
 import { Hono } from "hono";
 import { jwt } from "hono/jwt";
@@ -9,7 +10,7 @@ const walletRouter = new Hono();
 
 walletRouter.use("/*",
   jwt({
-    secret: process.env.JWT_SECRET!,
+    secret: config.jwtSecret,
     alg: "HS256",
   })
 )

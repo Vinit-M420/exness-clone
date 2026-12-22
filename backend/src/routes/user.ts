@@ -1,3 +1,4 @@
+import { config } from "../config";
 import { db } from "../db";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm"
@@ -11,7 +12,7 @@ const userRouter = new Hono()
 
 userRouter.use("/*",
   jwt({
-    secret: process.env.JWT_SECRET!,
+    secret: config.jwtSecret,
     alg: "HS256",
   })
 )
@@ -116,9 +117,6 @@ userRouter.get("/watchlist", async (c) => {
                     .where(eq(users_watchlist.userId, userId))
                     .orderBy(users_watchlist.orderIndex);
 
-    if (symbolList.length === 0 || !symbolList){ 
-        return c.json({ "message": "No watchlist symbols found" }, HttpStatusCode.NotFound);               
-    }
 
     return c.json({ message: "Watchlist returned", symbolList }, HttpStatusCode.Ok); 
 });
@@ -150,6 +148,8 @@ userRouter.put("/watchlist", async (c) => {
       .delete(users_watchlist)
       .where(eq(users_watchlist.userId, userId));
 
+    // An emptied watchlist is valid - drizzle throws on insert().values([])
+    if (symbols.length === 0) return;
     await tx.insert(users_watchlist).values(
       symbols.map((item: { symbol: string; orderIndex: number; }) => ({
         userId,

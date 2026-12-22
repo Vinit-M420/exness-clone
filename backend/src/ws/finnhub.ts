@@ -1,92 +1,126 @@
-import dotenv from "dotenv";
 import { set } from "./priceStore";
 import { priceWatcher } from "./priceWatcher";
 import { handleTrades } from "../handler/tradeHandler";
-import { redisClient } from "../redis/client";
 import type { CandleUpdate } from "../types/candleType";
-dotenv.config();
+import { config } from "../config";
 
 const FINNHUB_WS_URL = "wss://ws.finnhub.io";
+const MAX_RECONNECT_DELAY_MS = 30_000;
+
+export type FinnhubTrade = { s: string; p: number; v: number; t: number };
+export type TradeMessage = { type: "trade"; data: FinnhubTrade[] };
+
 let finnhubSocket: WebSocket | null = null;
-let candleCallback: ((updates: CandleUpdate[]) => void) | null = null;
+let reconnectDelay = 1000;
+let started = false;
 
-export async function connectFinnhub(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  onMessage: (payload: any) => void,
-  onCandleUpdate?: (updates: CandleUpdate[]) => void
+// Every symbol we want from Finnhub. Subscriptions are sticky (never dropped
+// while the process runs): the set is bounded by the curated symbol list
+// (data/allsymbols.ts, well under Finnhub's free-tier limit), and dropping a
+// symbol that some open order or browser still needs would silently freeze
+// its prices and its SL/TP/limit triggers.
+const wanted = new Set<string>();
+
+let onTrades: (msg: TradeMessage) => void = () => {};
+let onCandles: (updates: CandleUpdate[]) => void = () => {};
+
+export function startFinnhub(
+  tradeListener: (msg: TradeMessage) => void,
+  candleListener: (updates: CandleUpdate[]) => void
 ) {
-  if (finnhubSocket) return;
+  onTrades = tradeListener;
+  onCandles = candleListener;
+  if (started) return;
+  started = true;
+  if (!config.finnhubApiKey) return; // already warned in config
+  connect();
+}
 
-  if (onCandleUpdate) candleCallback = onCandleUpdate;
-  
-  finnhubSocket = new WebSocket(`${FINNHUB_WS_URL}?token=${process.env.FINNHUB_API_KEY}`);
+function connect() {
+  const socket = new WebSocket(`${FINNHUB_WS_URL}?token=${config.finnhubApiKey}`);
+  finnhubSocket = socket;
 
-  finnhubSocket.onopen = async () => {
-    console.log("Connected to Finnhub WS");
-
-    // Re-subscribe to whatever symbols were active before this connection
-    // opened (initial boot, or after a dropped/reconnected upstream socket) -
-    // otherwise price/candle flow silently stops after a reconnect until a
-    // new frontend client happens to connect and re-triggers a subscribe.
-    try {
-      const symbols = await redisClient.smembers("active:symbols");
-      for (const symbol of symbols) {
-        subscribeSymbol(symbol);
-      }
-    } catch (error) {
-      console.error("Failed to resubscribe active symbols on Finnhub connect:", error);
-    }
+  socket.onopen = () => {
+    console.log(`[Finnhub] Connected, subscribing ${wanted.size} symbols`);
+    reconnectDelay = 1000;
+    // Fresh connection has no subscriptions - (re)send all of them
+    for (const symbol of wanted) send(socket, "subscribe", symbol);
   };
 
-  finnhubSocket.onmessage = async (event) => {
-    const msg = JSON.parse(event.data);
-    // console.log("📥 Received from Finnhub:", msg.type, msg); 
-
-    if (msg.type !== "trade" || !Array.isArray(msg.data) || msg.data.length === 0){
-      // console.log("⏭️ Skipping non-trade message"); 
+  socket.onmessage = (event) => {
+    let msg: { type?: string; data?: unknown; msg?: string };
+    try {
+      msg = JSON.parse(String(event.data));
+    } catch {
+      return; // not JSON - ignore
+    }
+    if (msg.type === "error") {
+      console.error("[Finnhub] Error message:", msg.msg);
       return;
-    } 
-    onMessage(msg);
-
-    // Errors here (Redis down, DB error in open/closePosition, ...) would
-    // otherwise be unhandled rejections from the WS handler
-    try {
-      const candleUpdates = await handleTrades(msg.data);
-      if (candleUpdates.length > 0 && candleCallback) {
-        candleCallback(candleUpdates);
-      }
-    } catch (error) {
-      console.error("handleTrades failed:", error);
     }
+    if (msg.type !== "trade" || !Array.isArray(msg.data) || msg.data.length === 0) return;
 
-    const latestTrade = msg.data[msg.data.length - 1];
-    set(latestTrade.s, latestTrade.p);
-    // console.log("latestTrade:", latestTrade)
-    try {
-      await priceWatcher(latestTrade.s, latestTrade.p);
-    } catch (error) {
-      console.error(`priceWatcher failed for ${latestTrade.s}:`, error);
-    }
+    const trades = (msg.data as FinnhubTrade[]).filter(
+      (t) => typeof t?.s === "string" && Number.isFinite(t.p) && t.p > 0
+    );
+    if (trades.length > 0) void processTrades(trades);
   };
 
-  finnhubSocket.onclose = () => {
-    console.log("Finnhub WS closed, reconnecting...");
-    finnhubSocket = null;
-    setTimeout(() => connectFinnhub(onMessage, candleCallback || undefined), 2000);  
+  socket.onclose = () => {
+    if (finnhubSocket === socket) finnhubSocket = null;
+    console.warn(`[Finnhub] Disconnected, reconnecting in ${reconnectDelay / 1000}s`);
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
   };
 
-  finnhubSocket.onerror = (err) => console.error("Finnhub WS error", err);
+  socket.onerror = (err) => console.error("[Finnhub] Socket error:", (err as ErrorEvent).message ?? err);
 }
 
+async function processTrades(trades: FinnhubTrade[]) {
+  // Latest price per symbol in this batch (a batch can mix symbols)
+  const latest = new Map<string, number>();
+  for (const t of trades) latest.set(t.s, t.p);
+  for (const [symbol, price] of latest) set(symbol, price);
 
+  try {
+    onTrades({ type: "trade", data: trades });
+  } catch (error) {
+    console.error("[Finnhub] Trade broadcast failed:", error);
+  }
+
+  try {
+    const candleUpdates = await handleTrades(trades);
+    if (candleUpdates.length > 0) onCandles(candleUpdates);
+  } catch (error) {
+    console.error("[Finnhub] Candle update failed:", error);
+  }
+
+  for (const [symbol, price] of latest) priceWatcher(symbol, price);
+}
+
+function send(socket: WebSocket, type: "subscribe" | "unsubscribe", symbol: string) {
+  // send() throws if the socket isn't open; the onopen handler covers that case
+  if (socket.readyState !== WebSocket.OPEN) return;
+  try {
+    socket.send(JSON.stringify({ type, symbol }));
+  } catch (error) {
+    console.error(`[Finnhub] Failed to ${type} ${symbol}:`, error);
+  }
+}
+
+// Safe to call any time, any number of times - never throws.
 export function subscribeSymbol(symbol: string) {
-  finnhubSocket?.send(
-    JSON.stringify({ type: "subscribe", symbol })
-  );
+  if (wanted.has(symbol)) return;
+  wanted.add(symbol);
+  if (finnhubSocket) send(finnhubSocket, "subscribe", symbol);
 }
 
-export function unsubscribeSymbol(symbol: string) {
-  finnhubSocket?.send(
-    JSON.stringify({ type: "unsubscribe", symbol })
-  );
+export function closeFinnhub() {
+  started = false;
+  const socket = finnhubSocket;
+  finnhubSocket = null;
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+  }
 }

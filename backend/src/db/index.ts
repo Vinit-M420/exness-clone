@@ -1,18 +1,19 @@
-// Old Neon-http severless approach //
-// import { drizzle } from "drizzle-orm/neon-http"
-// import { neon } from "@neondatabase/serverless"
-// import * as schema from "./schema"
-// const neonClient = neon(process.env.DATABASE_URL!)
-// export const db = drizzle(neonClient, { schema });
-
-// New Neon-http serverless approach
+// Neon serverless driver over WebSockets (works with Neon; for a plain
+// Postgres you'd swap this for drizzle-orm/node-postgres).
 import { neonConfig, Pool } from '@neondatabase/serverless';
 import { drizzle } from 'drizzle-orm/neon-serverless';
 import * as schema from "./schema"
 import ws from 'ws';
+import { config } from "../config";
 
-// Enable WebSocket support
 neonConfig.webSocketConstructor = ws;
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+export const pool = new Pool({ connectionString: config.databaseUrl });
+
+// An idle client dropping (Neon scales to zero, network blips) emits 'error'
+// on the pool - unhandled, that event would crash the whole process.
+pool.on("error", (err: Error) => {
+  console.error("[DB] Idle client error:", err.message);
+});
+
 export const db = drizzle(pool, { schema });

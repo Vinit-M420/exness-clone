@@ -1,68 +1,89 @@
-import { redisClient } from "../redis/client";
-import type { subscription } from "../types/subscription";
-import { connectFinnhub, subscribeSymbol } from "./finnhub";
+import type { ServerWebSocket, WebSocketHandler } from "bun";
+import { AllSymbols } from "../../../data/allsymbols";
+import { startFinnhub, subscribeSymbol, type TradeMessage } from "./finnhub";
 import type { CandleUpdate } from "../types/candleType";
 
+// Real-time fan-out to browsers. Each client tells us which symbols it wants
+// ({type: "subscribe" | "unsubscribe", symbol}); it only receives trades and
+// candle updates for those.
 
-const clients = new Set<Bun.ServerWebSocket>();
+export type ClientData = { symbols: Set<string> };
+type Client = ServerWebSocket<ClientData>;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isSubscription(obj: any): obj is subscription {
-  return obj && obj.type === "subscribe" && typeof obj.symbol === "string";
+const MAX_SYMBOLS_PER_CLIENT = 50;
+const KNOWN_SYMBOLS = new Set<string>(AllSymbols);
+
+const clients = new Set<Client>();
+
+export function newClientData(): ClientData {
+  return { symbols: new Set() };
 }
 
-connectFinnhub(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (data: any) => {
-    // console.log("📊 Broadcasting trade data to", clients.size, "clients:", data); 
-    for (const client of clients) {
-      client.send(JSON.stringify(data));
-    }
-  },
+// Legacy behaviour kept for frontends that read prices without subscribing:
+// a client that never subscribed gets everything.
+function wants(client: Client, symbol: string) {
+  return client.data.symbols.size === 0 || client.data.symbols.has(symbol);
+}
 
-  (updates: CandleUpdate[]) => {
-    // console.log("🕯️ Broadcasting candle updates:", updates); 
-    for (const update of updates) {
-      for (const client of clients) {
-        client.send(JSON.stringify(update));
-      }
+function broadcastTrades(msg: TradeMessage) {
+  if (clients.size === 0) return;
+  for (const client of clients) {
+    const data = msg.data.filter((t) => wants(client, t.s));
+    if (data.length > 0) client.send(JSON.stringify({ type: "trade", data }));
+  }
+}
+
+function broadcastCandles(updates: CandleUpdate[]) {
+  if (clients.size === 0) return;
+  for (const update of updates) {
+    const payload = JSON.stringify(update);
+    for (const client of clients) {
+      if (wants(client, update.symbol)) client.send(payload);
     }
   }
-);
+}
 
-Bun.serve({
-  port: 3001,
+export function startPriceFeed() {
+  startFinnhub(broadcastTrades, broadcastCandles);
+}
 
-  fetch(req, server) {
-    if (server.upgrade(req)) return;
-    return new Response("WS server running");
+export const websocketHandlers: WebSocketHandler<ClientData> = {
+  // Small control messages only
+  maxPayloadLength: 4 * 1024,
+  // A client that can't keep up (buffer > 1 MB) is dropped; it reconnects
+  // and resubscribes instead of growing server memory without bound.
+  backpressureLimit: 1024 * 1024,
+  closeOnBackpressureLimit: true,
+
+  open(ws) {
+    clients.add(ws);
   },
 
-  websocket: {
-    async open(ws) {
-      console.log("Client connected");
-      clients.add(ws);
+  message(ws, message) {
+    let parsed: { type?: unknown; symbol?: unknown };
+    try {
+      parsed = JSON.parse(String(message));
+    } catch {
+      return;
+    }
+    const { type, symbol } = parsed ?? {};
+    if (typeof symbol !== "string" || !KNOWN_SYMBOLS.has(symbol)) return;
 
-
-      const symbols = await redisClient.smembers("active:symbols");
-      for (const symbol of symbols) {
-        subscribeSymbol(symbol);
-      }
-    },
-
-    message(ws, message) {
-      const parsed = JSON.parse(message.toString());
-
-      if (isSubscription(parsed)) {
-        subscribeSymbol(parsed.symbol);
-      }
-    },
-
-    close(ws) {
-      clients.delete(ws);
-      console.log("Client disconnected");
-    },
+    if (type === "subscribe") {
+      if (ws.data.symbols.size >= MAX_SYMBOLS_PER_CLIENT) return;
+      ws.data.symbols.add(symbol);
+      subscribeSymbol(symbol);
+    } else if (type === "unsubscribe") {
+      ws.data.symbols.delete(symbol);
+    }
   },
-});
 
-console.log("🚀 WS server running on ws://localhost:3001");
+  close(ws) {
+    clients.delete(ws);
+  },
+};
+
+export function closeAllClients() {
+  for (const client of clients) client.close(1001, "Server shutting down");
+  clients.clear();
+}

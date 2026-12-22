@@ -1,3 +1,4 @@
+import { config } from "../config";
 import { db } from "../db";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm"
@@ -102,7 +103,7 @@ authRouter.post("/login", async (c) => {
                 id: existingUser.id,
                 exp: Math.floor(Date.now() / 1000) + 60 * 50 * 2, // 2 hours
             }
-            const token = await sign(payload, process.env.JWT_SECRET!)
+            const token = await sign(payload, config.jwtSecret)
             return c.json({token: token, message: "Login Successful"}, HttpStatusCode.Ok);
         }
     }

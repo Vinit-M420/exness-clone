@@ -1,3 +1,4 @@
+import { config } from "../config";
 import { db } from "../db";
 import { Hono } from "hono";
 import { jwt } from "hono/jwt";
@@ -6,9 +7,9 @@ import { eq, and, gte, sql } from "drizzle-orm"
 import { HttpStatusCode } from "../schemas/http_response";
 import { orders, wallet_transactions, wallets } from "../db/schema";
 import { AddLimitsSchema, LimitOrderRequestSchema, MarketOrderRequestSchema } from "../schemas/market_order";
-import { subscribeSymbol, unsubscribeSymbol } from "../ws/finnhub";
-import { addSymbols, removeSymbols } from "../ws/activeSymbols";
+import { subscribeSymbol } from "../ws/finnhub";
 import { redisClient } from "../redis/client";
+import { addOrderTriggers, bestEffort, removeOrderTriggers } from "../redis/orderTriggers";
 // import { price } from "../../test/mock_pricefeed";
 import { checker } from "../funcs/checker";
 
@@ -37,7 +38,7 @@ function isUniqueViolation(e: unknown) {
 }
 
 orderRouter.use("/*",
-  jwt({ secret: process.env.JWT_SECRET! , alg: "HS256",}),
+  jwt({ secret: config.jwtSecret , alg: "HS256",}),
 )
 
 orderRouter.use("/*", async (c, next) => {
@@ -123,7 +124,7 @@ orderRouter.post("/market", async (c) => {
   const requiredMargin = positionVal / leverage
 
   try {
-  await db.transaction(async (tx) => {
+  const orderId = await db.transaction(async (tx) => {
     // Atomic conditional debit: only succeeds if the balance still covers the
     // margin at write time, so concurrent orders can't overdraw the wallet
     const [debited] = await tx.update(wallets)
@@ -172,22 +173,14 @@ orderRouter.post("/market", async (c) => {
         referenceId: insertedOrder.id
       });
 
-      await redisClient.sadd("active:symbols", symbol);
-      
-      if (stopLoss) {
-        await redisClient.zadd(`sl:${symbol}:${side}`,
-          Number(stopLoss),
-          insertedOrder.id
-      )}
-      if (takeProfit) {
-        await redisClient.zadd(
-          `tp:${symbol}:${side}`,
-          Number(takeProfit),
-          insertedOrder.id
-      )}
-      const isFirst = addSymbols(symbol);
-      if (isFirst) subscribeSymbol(symbol); 
+    return insertedOrder.id;
   });
+
+  // After commit: a Redis hiccup must not undo (or fail) a placed order
+  subscribeSymbol(symbol);
+  await bestEffort("register SL/TP", () => addOrderTriggers({
+    id: orderId, symbol, side, status: "open", stopLoss, takeProfit,
+  }));
 
   return c.json({ 
     message: "Market order placed"}, HttpStatusCode.Created);
@@ -283,12 +276,9 @@ orderRouter.put("/exit/:id", async (c) => {
   
   });
     // Order is closed now, drop its SL/TP so priceWatcher doesn't close it again
-    await redisClient.zrem(`sl:${isOrderPresent.symbol}:${isOrderPresent.side}`, orderId);
-    await redisClient.zrem(`tp:${isOrderPresent.symbol}:${isOrderPresent.side}`, orderId);
+    // (if this fails, closePosition just finds it already closed)
+    await bestEffort("drop SL/TP", () => removeOrderTriggers(isOrderPresent));
 
-    const shouldUnsub = removeSymbols(isOrderPresent.symbol);
-    if (shouldUnsub) unsubscribeSymbol(isOrderPresent.symbol);
-    
     return c.json({ message: "Order closed" }, HttpStatusCode.Ok);
 
   }catch(e){
@@ -326,7 +316,7 @@ orderRouter.post("/limit", async (c) => {
       HttpStatusCode.ServiceUnavailable);
 
   try{
-    await db.transaction(async (tx) => {
+    const orderId = await db.transaction(async (tx) => {
     const [insertedOrder] = await tx.insert(orders).values({
       userId: userId as string,
       walletId: walletId as string,
@@ -345,12 +335,17 @@ orderRouter.post("/limit", async (c) => {
       createdAt: new Date(),
     }).returning({ id: orders.id });
 
-    if (!insertedOrder) if (!insertedOrder) throw new Error("Limit order creation failed");
-    await redisClient.sadd("active:symbols", symbol);
-    await redisClient.zadd(`trigger:${symbol}:${side}`, Number(triggerPrice), insertedOrder.id);
-    // SL/TP stay in Postgres only until the order fills - openPosition registers
-    // them in Redis then, so they can't fire (and be lost) while still pending
+    if (!insertedOrder) throw new Error("Limit order creation failed");
+    return insertedOrder.id;
   });
+
+  // After commit. SL/TP stay in Postgres only until the order fills -
+  // openPosition registers them in Redis then, so they can't fire (and be
+  // lost) while still pending. The symbol must be streaming for it to fill.
+  subscribeSymbol(symbol);
+  await bestEffort("register limit trigger", () => addOrderTriggers({
+    id: orderId, symbol, side, status: "pending", triggerPrice,
+  }));
   return c.json({ message: "Limit order filed" }, HttpStatusCode.Created);
   }
   catch(e){
