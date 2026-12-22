@@ -1,124 +1,135 @@
 # Project Overview
 
-Exness Clone — a learning project simulating a CFD trading platform (market/limit orders, stop loss / take profit, real-time price feed from Finnhub). No real money or execution; not for production use.
+Exness Clone — a learning project simulating a CFD trading platform (market/limit orders, stop loss / take profit, real-time price feed from Finnhub). No real money or execution; not for production trading.
 
-- **Frontend**: Next.js 16 (App Router) + React 19 + TypeScript, Tailwind CSS 4, shadcn/ui (`components/ui`), `lightweight-charts` for candles.
-- **Backend** (`backend/`): Bun + Hono API, Drizzle ORM over Postgres (Neon serverless driver), Redis (Bun's built-in `RedisClient`) as an order-trigger cache, Finnhub WebSocket as the market data source.
-- **Package manager**: Bun (`bun.lock` present at root and in `backend/`; no npm/yarn/pnpm lockfiles). Two independent Bun/Node projects in one repo — root (frontend) and `backend/` (API + WS + price engine) — each with its own `package.json` and must be run separately.
-- **Runtime requirement**: Bun (for backend, and for `bun install`/scripts); Node-compatible runtime for Next.js dev/build.
+- **Frontend**: Next.js 16 (App Router) + React 19 + TypeScript, Tailwind CSS 4, shadcn/ui (`components/ui`), `lightweight-charts` for candles, `sonner` toasts.
+- **Backend** (`backend/`): Bun + Hono API, Drizzle ORM over Postgres (Neon serverless driver), Redis (Bun's built-in `RedisClient`) as an order-trigger cache and candle store, Finnhub WebSocket as the market data source.
+- **Package manager**: Bun (`bun.lock` at root and in `backend/`; no npm/yarn/pnpm lockfiles). Two independent projects in one repo — root (frontend) and `backend/` (API + WS + price engine) — each with its own `package.json`, run separately.
+- **Runtime requirement**: Bun 1.3+ (backend, scripts); Node-compatible runtime for Next.js dev/build.
 
 # Repository Structure
 
 ```
-app/                      Next.js App Router pages (dashboard, login, signup, layout)
-components/dashboard/     Trading UI: InstrumentsPanel, OrderPlacingPanel, OrdersTab, CandleChart
-components/dashboard/funcs/   Pure helpers (deriveSignal, deriveAskBid, sensors, SortableRow) + updateWatchlistOnServer (API call)
-components/dashboard/hooks/   usePriceStoreHook.ts — owns the frontend WS connection to the backend price server (port 3001) and derives ticker state
+app/                      Next.js App Router pages (dashboard, login, signup, layout) + error.tsx / global-error.tsx
+components/dashboard/     Trading UI: InstrumentsPanel, OrderPlacingPanel, OrdersTab, orderDetail (edit dialog), CandleChart
+components/dashboard/funcs/   Pure helpers (deriveSignal, deriveAskBid + formatPrice, orderStatusToasts, SortableRow) + updateWatchlistOnServer
+components/dashboard/hooks/   usePriceStoreHook.ts — React bindings for the shared price feed (usePriceStore, useTicker, useCandleStream, useFeedStatus)
+components/ErrorBoundary.tsx  Per-panel crash containment used by app/dashboard/page.tsx
 components/ui/            shadcn/ui primitives (new-york style, see components.json)
-types/                    Shared frontend TS interfaces (order, position, symbol, ticker)
-data/                     Symbol lists (allsymbols, topsymbols), spread config, mock data — imported by both frontend and backend (cross-project import)
+lib/api.ts                REST client: base URL, bearer token, JSON, timeout, 401 → back to /login
+lib/priceFeed.ts          The ONE price WebSocket per tab: ref-counted subscriptions, batched ticks, candle fan-out, status
 lib/utils.ts              `cn()` class-merge helper
+types/                    Shared frontend TS interfaces (order, symbol, ticker)
+data/                     Symbol lists (allsymbols, topsymbols), per-symbol spread — imported by both frontend and backend
+e2e/                      Playwright UI tests (REST mocked via e2e/mockApi.ts, WebSocket mocked via routeWebSocket)
 
-backend/src/app.ts         Hono app: registers CORS + all route groups under /api/v1/*
-backend/src/index.ts       HTTP server entrypoint (port 3002); also imports ws/priceServer as a side effect
+backend/src/index.ts       Entrypoint: one Bun.serve on PORT (REST + /health + WebSocket at /ws), legacy WS-only listener on WS_PORT, starts the price feed + trigger reconciler, graceful SIGTERM
+backend/src/config.ts      All env config, validated at boot (fails fast on missing DATABASE_URL / JWT_SECRET)
+backend/src/app.ts         Hono app: CORS (from CORS_ORIGIN), secure headers, body limit, auth rate limit, /health, JSON onError/notFound, route groups under /api/v1/*
 backend/src/routes/        auth, user, wallets, symbols, orders, candles — one Hono router per resource
-backend/src/db/schema.ts   Drizzle schema: users, users_watchlist, wallets, wallet_transactions, orders
-backend/src/db/index.ts    Drizzle client (neon-serverless Pool + ws), exported as `db`
-backend/src/redis/client.ts  Bun RedisClient singleton (redis://localhost:6379, not URL-configurable)
-backend/src/ws/            Real-time engine: finnhub.ts (upstream WS), priceServer.ts (downstream WS server, port 3001), priceStore.ts (in-memory latest price), priceWatcher.ts (trigger/SL/TP evaluation), activeSymbols.ts, openPosition.ts, closePosition.ts
-backend/src/handler/tradeHandler.tsx   Active trade-to-candle handler, used by ws/finnhub.ts
-backend/src/candles/       candleEngine.tsx (candle aggregation), candleStore.tsx (Redis-backed candle storage)
-backend/src/schemas/       Zod request schemas (market_order, user_schema, watchlist_schema) + HttpStatusCode enum
+backend/src/db/            schema.ts (Drizzle schema), index.ts (`db` + `pool`, with pool error listener), wallets.ts (getOrCreateWallet, isUniqueViolation)
+backend/src/redis/         client.ts (REDIS_URL), orderTriggers.ts (add/remove/sync an order's trigger/sl/tp keys, bestEffort), rebuildTriggers.ts (reconcile from Postgres on boot + every 60s)
+backend/src/ws/            finnhub.ts (upstream WS, sticky subscriptions), priceServer.ts (browser WS handlers, per-client subscriptions), priceStore.ts (latest price + age), priceWatcher.ts (trigger/SL/TP engine), openPosition.ts, closePosition.ts
+backend/src/funcs/orderLevels.ts   validateExitLevels — SL/TP side-of-price rule shared by all order routes
+backend/src/schemas/       Zod request schemas, validation.ts (validationErrorBody), http_response.ts (HttpStatusCode)
+backend/src/handler/tradeHandler.tsx   Trade → candle handler used by ws/finnhub.ts
+backend/src/candles/       candleEngine.tsx, candleStore.tsx (Redis Lua upsert), aggregate.tsx (timeframe rollups)
+backend/src/**/*.test.ts   bun:test suites (see Verification)
 backend/drizzle/migrations/  Generated SQL migrations + snapshots (drizzle-kit)
+backend/Dockerfile          Production image — build with the REPO ROOT as context (imports ../data)
 backend/docker-compose.yml  Local Postgres + Adminer for dev
-backend/test/               Ad-hoc manual scripts (not an automated test suite — see Verification)
+backend/test/               Ad-hoc manual scripts (print output; not part of `bun test src`)
 ```
 
 # Development Commands
 
-Run frontend and backend from their own directories; each needs its own `bun install`.
+Run frontend and backend from their own directories; each needs its own `bun install`. Env templates: `.env.example` (frontend) and `backend/.env.example`.
 
 **Frontend (repo root)**
 - Install: `bun install`
-- Dev server: `bun run dev` (Next.js, default port 3000)
-- Run both frontend and backend together: `bun run dev:all` (from repo root; requires `cd backend && bun install` to have been run at least once, plus Postgres/Redis up — see Backend section below)
-- Build: `bun run build`
-- Start production build: `bun run start`
-- Lint: `bun run lint` (ESLint via `eslint.config.mjs`, next/core-web-vitals + next/typescript)
-- Format: Not configured (no Prettier config found)
-- Type check: Not configured as a script — run `bunx tsc --noEmit` directly
-- Tests: Not configured (no test runner/config in root `package.json`)
+- Dev server: `bun run dev` (port 3000); both projects together: `bun run dev:all`
+- Build / start: `bun run build` / `bun run start`
+- Lint: `bun run lint`
+- Type check: `bunx tsc --noEmit`
+- E2E tests: `bun run test:e2e` (Playwright; starts the dev server if needed; first run needs `bunx playwright install chromium`). Against a production build: `bun run build && bun run start -p 3100`, then `E2E_BASE_URL=http://localhost:3100 bunx playwright test`.
+- Format: not configured
 
 **Backend (`backend/`)**
-- Install: `cd backend && bun install`
-- Dev server: `bun --watch src/index.ts` (starts Hono API on port 3002 **and** the WS price server on port 3001, since `src/index.ts` imports `./ws/priceServer` as a side effect)
-  - Also runnable from repo root as `bun run dev:backend`, or together with the frontend via `bun run dev:all`.
-- Build: Not configured (Bun runs TS directly; no build step defined)
-- Lint: Not configured (no ESLint config in `backend/`)
-- Format: Not configured
-- Type check: Not configured as a script — run `bunx tsc --noEmit` from `backend/`
-- Tests: Not configured as an automated suite. `backend/test/*.ts` are standalone manual scripts (e.g. `bun run test/redis_test.ts`, `bun run test/finnhub_test.ts`) that print output for manual inspection — they are not assertions and not wired into any test runner.
-- DB migrations (Drizzle Kit, from `backend/`):
-  - Generate migration from schema changes: `bunx drizzle-kit generate`
-  - Apply migrations: `bunx drizzle-kit migrate`
-  - Requires `DATABASE_URL` in `backend/.env`
-- Local Postgres for dev: `docker compose up -d` (from `backend/`, uses `backend/docker-compose.yml`; also starts an Adminer UI on port 8080)
+- Install: `bun install`
+- Dev server: `bun run dev` (API + `/ws` on 3002, legacy WS on 3001); from root: `bun run dev:backend`
+- Start (prod): `bun run start`
+- Tests: `bun run test` (= `bun test src`; needs Redis on `REDIS_URL`, uses throwaway keys; never touches Postgres). From root: `bun run test:backend`.
+- Type check: `bun run typecheck`
+- Migrations: `bun run db:generate` after schema changes, `bun run db:migrate` to apply (needs `DATABASE_URL`)
+- Local Postgres: `docker compose up -d` (Note: the Neon serverless driver in `db/index.ts` only talks to Neon; a plain Postgres needs `drizzle-orm/node-postgres` instead.)
 
 # Architecture
 
-**Client/server boundary**: Next.js frontend (port 3000) talks to two separate backend processes:
-1. Hono REST API on port 3002 (`NEXT_PUBLIC_API_BASE`) — auth, orders, wallet, symbols, candles history.
-2. Raw Bun WebSocket server on port 3001 (`NEXT_PUBLIC_WS_API_BASE`) — live price ticks and candle updates only. `components/dashboard/hooks/usePriceStoreHook.ts` owns this connection; components subscribe/unsubscribe to symbols by sending `{type: "subscribe"|"unsubscribe", symbol}` over the socket.
+**Client/server boundary**: The Next.js frontend talks to one backend process:
+1. REST under `/api/v1` (`NEXT_PUBLIC_API_BASE`) — always via `lib/api.ts` (`apiFetch`), which attaches the token, parses JSON, times out after 15s and turns any 401 into "clear token → `/login?expired=1`".
+2. WebSocket (`NEXT_PUBLIC_WS_API_BASE`, production: `wss://<api>/ws`) — live trades and candle updates. **Exactly one socket per tab**, owned by `lib/priceFeed.ts`. Components never open sockets; they use the hooks in `usePriceStoreHook.ts`, which retain/release symbols (ref-counted). The client sends `{type: "subscribe"|"unsubscribe", symbol}`; the server only streams subscribed symbols to that client. Ticks are batched (≤10 React updates/s).
 
-**Auth**: JWT (`hono/jwt`), `HS256`, signed/verified with `JWT_SECRET`. Passwords hashed with `Bun.password` (bcrypt). Token issued on `/api/v1/auth/login`, stored in `localStorage` on the frontend (`token` key), sent as `Authorization: Bearer <token>`. Protected routers apply `jwt()` middleware on `"/*"` and read `c.get("jwtPayload")`; `orders.ts` additionally loads the user's wallet in middleware and sets `userId`/`walletId`/`walletBalance` on the Hono context (typed in `backend/src/types/hono.d.ts`).
+**Auth**: JWT (`hono/jwt`, HS256, `config.jwtSecret`), 2h expiry. Passwords hashed with `Bun.password` (bcrypt). Signup creates user + wallet + starter watchlist in one transaction and returns a token. Login returns one generic 401 for unknown email / wrong password. Emails are stored lower-cased and looked up case-insensitively. Token lives in `localStorage` (`token`); the dashboard redirects to `/login` when it's missing or its `exp` has passed. `/api/v1/auth/*` is rate limited (20/min/IP, in-memory).
+
+**Wallets**: every user has exactly one (`wallets.user_id` unique). `getOrCreateWallet()` creates it on first use for older accounts — use it instead of assuming a wallet exists.
 
 **Order/trading data flow**:
-1. Frontend places market/limit orders via `POST /api/v1/order/{market,limit}` (validated with Zod schemas in `backend/src/schemas/market_order.ts`).
-2. Order writes happen inside a single `db.transaction` (order insert + wallet_transactions ledger row + wallet balance update) — always keep these three writes atomic when touching order logic.
-3. Pending/limit triggers, plus SL/TP for open orders, are stored **only in Redis** as sorted sets keyed `trigger:<symbol>:<side>`, `sl:<symbol>:<side>`, `tp:<symbol>:<side>` (score = price, member = order id). Postgres is the source of truth for order state; Redis is a derived execution cache — the README explicitly says Redis is not strictly needed but is used for cache/learning purposes. When editing orders (`PUT /order/edit/:id`) or deleting them, the corresponding Redis entries must be kept in sync (see existing `zadd`/`zrem` calls).
-4. `backend/src/ws/finnhub.ts` maintains the upstream Finnhub WS connection, subscribed only to symbols with active orders (`activeSymbols.ts` tracks the subscriber-count). Each incoming trade: updates `priceStore` (in-memory latest price), feeds `handleTrades` (→ candle aggregation in `candles/candleEngine.tsx`), and calls `priceWatcher(symbol, price)`.
-5. `priceWatcher.ts` is the trigger engine: it scans the Redis sorted sets for the symbol and calls `openPosition` (pending → open) or `closePosition` (open → closed, computing PnL) as thresholds are crossed. Orders are removed from Redis *before* execution to avoid double-processing.
-6. `priceServer.ts` (port 3001) rebroadcasts every Finnhub trade and every candle update verbatim to all connected frontend WS clients — it does not filter per-client by subscription, so all connected clients receive all subscribed-symbol data.
+1. Frontend places market/limit orders via `POST /api/v1/order/{market,limit}` (Zod schemas in `schemas/market_order.ts`, `Idempotency-Key` header → `orders.client_order_id`).
+2. Market orders need a **fresh** price (`priceStore.getFresh`, < 2 min old) or get 503. Margin = price × lots / 10 (leverage 10, also in `openPosition.ts` and the order panel).
+3. Money-moving writes (order insert/update + `wallet_transactions` ledger row + wallet balance change) happen inside a single `db.transaction`, with conditional atomic balance updates — keep these atomic.
+4. Pending/limit triggers, plus SL/TP for open orders, live **only in Redis** sorted sets `trigger:<symbol>:<side>`, `sl:<symbol>:<side>`, `tp:<symbol>:<side>` (score = price, member = order id). SL/TP are registered only once an order is **open**. Postgres is the source of truth; Redis is a derived cache:
+   - Redis writes happen **after** the DB commit and are best-effort (`bestEffort()` in `redis/orderTriggers.ts`) — a Redis failure never fails/rolls back an order.
+   - `startTriggerReconciler()` re-adds every pending/open order's keys from Postgres on boot and every 60s. That repairs Redis restarts, failed writes and executions that failed after being claimed. Re-adding is safe because executors only act on orders in the expected status.
+   - Use `addOrderTriggers` / `removeOrderTriggers` / `syncOrderTriggers` rather than raw `zadd`/`zrem` when changing an order.
+5. `ws/finnhub.ts` keeps the upstream Finnhub connection (backoff reconnect, resubscribes everything on open). Subscriptions are **sticky** — `subscribeSymbol()` adds to a set that is never shrunk (bounded by `data/allsymbols.ts`); there is no unsubscribe upstream, so closing a position can't freeze prices for others. Order routes call `subscribeSymbol` for their symbol; `subscribeSymbol` never throws. Each trade batch updates `priceStore`, feeds `handleTrades` (candles) and calls `priceWatcher(symbol, price)` per symbol.
+6. `priceWatcher.ts`: one scan per symbol at a time (ticks during a scan coalesce into one follow-up at the latest price). Each order is **claimed** by `ZREM` returning 1 before `openPosition`/`closePosition` runs, so it executes at most once; closing via SL also removes the TP (and vice versa). `priceWatcher` never rejects.
+7. `ws/priceServer.ts` validates symbols against `AllSymbols`, caps 50 per client and 4 KB messages, and drops clients whose send buffer exceeds 1 MB (they reconnect).
 
-**Candles**: `backend/src/routes/candles.ts` (`GET /api/v1/candles/:symbol?limit=`) reads aggregated candle history from `candleStore.tsx` (Redis-backed), populated by `candleEngine.tsx` as trades arrive. `components/dashboard/CandleChart.tsx` renders this with `lightweight-charts`, refreshed live via the WS candle-update messages.
+**Orders API semantics**: `PUT /order/edit/:id` *replaces* SL/TP (omitted/null = cleared); `triggerPrice` only for pending orders (omitted = unchanged). SL/TP must be on the correct side of the current price (open) or the trigger (pending) — `validateExitLevels`. Edit/delete/close are status-guarded and return **409** if the order changed state concurrently. Validation 400s return `{message, errors}` via `validationErrorBody` (message = first readable problem; the UI shows it).
 
-**State management**: No global store (no Redux/Zustand/Context providers found) — state lives in local `useState`/`useEffect` in page/component files, lifted only as far as `app/dashboard/page.tsx` and passed down as props (`orders`, `selectedSymbol`, `setTableRerender` trigger a manual refetch pattern instead of cache invalidation).
+**Prices**: `orders` price columns are `numeric(28, 8)` (migration 0016) so sub-$1 symbols keep precision; money columns stay `numeric(20, 2)`. Frontend formats with `formatPrice` (2/4/6 decimals by magnitude) and shows bid/ask from `data/spread.ts` (display only; fills are at mid price).
+
+**Candles**: `GET /api/v1/candles/:symbol?limit=&interval=` reads 1-minute candles from Redis (`candleStore.tsx`), rolled up on read (`aggregate.tsx`). `CandleChart.tsx` loads history over REST and applies live updates from `useCandleStream`.
+
+**State management**: No global store — local `useState`/`useEffect`, lifted to `app/dashboard/page.tsx`. Orders and wallet are polled every 3s while the tab is visible (and refreshed on refocus) to pick up server-side fills/SL/TP; `diffOrders` turns status changes into toasts. Live prices come from the shared feed via `useSyncExternalStore`.
 
 # Coding Conventions
 
-- **Backend routers**: one Hono sub-router per resource under `backend/src/routes/`, mounted in `backend/src/app.ts` under `/api/v1/<resource>`. Auth-gated routers apply `jwt()` via `router.use("/*", jwt({...}))` at the top of the file.
-- **Validation**: Zod schemas in `backend/src/schemas/`, parsed with `.safeParse()`; on failure return `{message, errors}` with `HttpStatusCode.BadRequest`. Reuse `HttpStatusCode` (`backend/src/schemas/http_response.ts`) instead of raw status numbers — most routes do, some newer ones (`edit`, `delete`) inconsistently use raw numbers; prefer the enum for new code.
-- **Error handling**: route handlers wrap DB/transaction logic in `try/catch`, log with `console.error`, and return `{message, error}` JSON with an appropriate `HttpStatusCode`. Money-moving logic (order create/close) is wrapped in `db.transaction`.
-- **DB access**: always via the Drizzle `db` singleton (`backend/src/db/index.ts`) and `drizzle-orm` query builders (`eq`, `and`, etc.) — no raw SQL in routes.
-- **Symbols**: the canonical tradable-symbol list lives in `data/allsymbols.ts` (shared, imported by both frontend and backend via the `@/*` → root path alias) and is used to build the Zod `SymbolEnum`. Don't hardcode symbol strings elsewhere; extend that list.
-- **Path aliases**: root `tsconfig.json` maps `@/*` to the repo root, so frontend code can (and does) import directly from `@/backend/src/...` (e.g. `components/dashboard/OrderPlacingPanel.tsx` imports the Drizzle `orders` table type). Be deliberate about this — it couples the frontend bundle to backend source; prefer importing only types/constants this way, not server-only runtime code (db clients, secrets).
-- **Frontend components**: client components are explicitly marked `'use client'`. UI primitives come from `components/ui` (shadcn, "new-york" style, `cn()` from `lib/utils.ts` for class merging) — reuse these instead of adding new UI libraries.
-- **TypeScript**: `strict: true` in both root and backend `tsconfig.json`. Backend source files mix `.ts` and `.tsx` extensions somewhat inconsistently (e.g. `candles/*.tsx`, `handler/tradeHandler.tsx` contain no JSX) — match the existing file's extension when editing it rather than renaming.
-- **Env access**: frontend reads `process.env.NEXT_PUBLIC_API_BASE` / `NEXT_PUBLIC_WS_API_BASE` directly in components (no central config module). Backend reads `process.env.*` directly per-file with `dotenv/config` imported where needed.
+- **Backend routers**: one Hono sub-router per resource under `backend/src/routes/`, mounted in `app.ts` under `/api/v1/<resource>`. Auth-gated routers apply `jwt({ secret: config.jwtSecret, alg: "HS256" })` on `"/*"`.
+- **Config/env**: backend reads env only through `backend/src/config.ts` (add new vars there and to `backend/.env.example`). Frontend reads `NEXT_PUBLIC_*` (REST base in `lib/api.ts`, WS URL in `lib/priceFeed.ts`). No `dotenv` in frontend code.
+- **Validation**: Zod schemas in `backend/src/schemas/`, `.safeParse()`, on failure `c.json(validationErrorBody(error), HttpStatusCode.BadRequest)`. Always use `HttpStatusCode`.
+- **Error handling**: unexpected errors may simply throw — `app.onError` logs them and returns `{message: "Internal server error"}`. Never put raw error objects / DB errors in responses. Expected failures return `{message}` with a specific status (404, 409, 422, 503...).
+- **DB access**: via the Drizzle `db` singleton and query builders (`eq`, `and`, ...). Use `sql` template fragments only where the builder can't express it (atomic increments, `lower(email)`).
+- **Symbols**: canonical list in `data/allsymbols.ts` (shared via the `@/*` alias / relative `../../../data` imports in the backend). Extend that list; don't hardcode symbol strings elsewhere.
+- **Path aliases**: root `@/*` → repo root. Frontend must not import backend runtime code (db, redis, config) — only types/constants.
+- **Frontend**: client components marked `'use client'`. REST via `apiFetch`, prices via the feed hooks (never `new WebSocket`), user-facing results via `sonner` toasts (no `alert()`). UI primitives from `components/ui` + `cn()`. Form inputs need unique ids (`useId`) since the same input components appear in the panel and dialogs.
+- **TypeScript**: `strict: true` in both projects. Backend mixes `.ts`/`.tsx` (e.g. `candles/*.tsx` have no JSX) — match the existing file's extension.
+- **Tests**: backend `*.test.ts` next to the code (`bun:test`; mock DB-touching modules with `mock.module`, use unique Redis keys). UI behaviour in `e2e/*.spec.ts` with `mockApi` and `routeWebSocket` (filter out Next's `/_next` HMR socket).
 
 # Feature Development Workflow
 
 For any non-trivial change:
-1. Inspect related code and existing patterns first (e.g. an existing route/handler/component of the same kind).
+1. Inspect related code and existing patterns first.
 2. Explain the planned files and approach before editing.
 3. Make the smallest consistent change.
-4. Update or add tests where appropriate (note: no automated test runner exists today — see Verification).
-5. Run the narrowest relevant checks first (e.g. `bunx tsc --noEmit` on the touched project).
-6. Run the full validation commands when practical (`bun run lint`, `bunx tsc --noEmit` in both root and `backend/`).
-7. Report changed files and verification results.
+4. Add/update tests: backend `bun:test` for engine/validation logic, Playwright spec for UI behaviour.
+5. Run the narrowest relevant checks first, then the full set (see Verification).
+6. Report changed files and verification results.
 
 # Safety and Boundaries
 
-- Never expose, commit, or print secrets. `.env` and `backend/.env` are gitignored — do not read secret values into output beyond what's needed, and never suggest committing them.
-- Do not modify environment files containing secrets unless explicitly asked; when adding a new required var, update `backend/.env.example` (not `backend/.env`).
-- Do not make broad refactors unless explicitly requested.
-- Do not introduce a new dependency if an existing one can solve the problem (e.g. Zod, Drizzle, shadcn/ui, `lightweight-charts` are already in place).
-- Do not change the `orders`/`wallets`/`wallet_transactions` schema or public API route shapes without calling out the impact — order execution logic (Redis keys, transaction flow, priceWatcher matching) depends on current field names and the pending→open→closed lifecycle.
-- Preserve existing behavior unless the task explicitly requires changing it. In particular, don't silently "fix" the two-`tradeHandler` naming overlap (`backend/src/candles/tradeHandler.tsx` appears unused/dead; `backend/src/handler/tradeHandler.tsx` is the one actually imported by `ws/finnhub.ts`) without flagging it — confirm before deleting.
+- Never expose, commit, or print secrets. `.env` / `backend/.env` are gitignored (`.env.example` files are tracked via `!.env.example`).
+- Don't modify env files containing secrets unless asked; document new vars in the `.env.example` files.
+- **Booting the backend against the real `DATABASE_URL` is not read-only**: the reconciler re-arms pending orders and the engine will fill/close any whose trigger the live price has crossed. For smoke tests, use an invalid `DATABASE_URL` (the API, `/ws` and Finnhub feed still work; DB calls fail harmlessly).
+- No broad refactors unless requested. Don't add dependencies when existing ones (Zod, Drizzle, shadcn/ui, lightweight-charts, sonner) suffice.
+- Don't change the `orders`/`wallets`/`wallet_transactions` schema or public API route shapes without calling out the impact — the engine depends on field names, the Redis key scheme and the pending→open→closed lifecycle. Schema changes need a generated migration (`bun run db:generate`) that someone must apply (`bun run db:migrate`).
+- Run **one** backend instance: the trigger engine, Finnhub connection, price store and rate limiter are in-process.
+- `backend/src/candles/tradeHandler.tsx` appears unused (the live one is `backend/src/handler/tradeHandler.tsx`) — confirm before deleting.
 
 # Verification
 
-- Frontend: `bun run lint` and `bunx tsc --noEmit` (root). Success = no ESLint errors, no TS errors. There is no automated test suite, so behavioral changes need manual verification (`bun run dev` and exercising the affected page).
-- Backend: `bunx tsc --noEmit` (from `backend/`). Success = no TS errors. No lint config and no automated tests exist; `backend/test/*.ts` scripts only print output for manual eyeballing and require live Redis/Finnhub credentials to run meaningfully.
-- Full stack manual check: `docker compose up -d` (Postgres, from `backend/`) + Redis running locally on 6379 + `bun --watch src/index.ts` (from `backend/`) + `bun run dev` (root), then confirm the dashboard loads, WS price ticks update, and placing a market order succeeds end-to-end.
-- Limitation: no CI config found in the repo, and no automated test coverage exists for order logic, price-trigger matching, or auth — new logic in these areas is currently unverified by anything but manual testing.
+- Frontend: `bun run lint`, `bunx tsc --noEmit`, `bun run test:e2e` (all green), and `bun run build` for anything touching routing/SSR.
+- Backend: `bun run typecheck` and `bun run test` (from `backend/`).
+- Smoke test the backend without touching data: `DATABASE_URL=postgres://nobody@127.0.0.1:1/x bun src/index.ts`, then `curl localhost:3002/health` (expect `degraded`, `redis: true`) and connect a WS client to `/ws`.
+- Full-stack manual check (writes real data): Redis running + `backend/.env` + `bun run dev:all`, then sign up, place a market and a limit order, set SL/TP.
+- Gaps: no automated test hits a real Postgres (order transactions, signup) — those are covered only by manual testing. No CI is configured.
