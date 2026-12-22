@@ -1,6 +1,5 @@
 {
   "name": "backend",
-  "module": "index.ts",
   "type": "module",
   "private": true,
   "devDependencies": {
@@ -17,6 +16,15 @@
     "drizzle-orm": "^0.45.1",
     "hono": "^4.11.7",
     "pg": "^8.16.3",
-    "ws": "^8.19.0"
+    "ws": "^8.19.0",
+    "zod": "4.1.13"
+  },
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "test": "bun test src",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate"
   }
 }

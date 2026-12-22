@@ -1,13 +1,16 @@
 import { inArray } from "drizzle-orm";
 import { db } from "../db";
 import { orders } from "../db/schema";
-import { redisClient } from "./client";
+import { addOrderTriggers } from "./orderTriggers";
+import { subscribeSymbol } from "../ws/finnhub";
 
-// Redis only holds a derived copy of order triggers (Postgres is the source of
-// truth), so after a Redis restart/flush the trigger:/sl:/tp: sets are empty and
-// nothing would ever execute. Re-populate them from Postgres, mirroring what the
-// order routes add at placement time. ZADD/SADD are idempotent, so this is safe
-// to run on every boot.
+// Redis only holds a derived copy of order triggers (Postgres is the source
+// of truth). Re-adding them from Postgres repairs:
+//   - a Redis restart/flush (all sets empty, nothing would ever execute)
+//   - a Redis write that failed after an order was committed
+//   - an order the price engine claimed but failed to execute (DB blip)
+// ZADD is idempotent, and openPosition/closePosition only act on an order in
+// the expected status, so re-adding something already handled is harmless.
 export async function rebuildTriggers() {
   const activeOrders = await db
     .select({
@@ -24,25 +27,37 @@ export async function rebuildTriggers() {
     .where(inArray(orders.status, ["pending", "open"]));
 
   const symbols = new Set<string>();
-
   for (const order of activeOrders) {
     symbols.add(order.symbol);
-
-    if (order.status === "pending" && order.orderType === "limit" && order.triggerPrice) {
-      await redisClient.zadd(`trigger:${order.symbol}:${order.side}`, Number(order.triggerPrice), order.id);
-    }
-    // SL/TP only watch open positions; pending orders register theirs on fill
-    if (order.status === "open" && order.stopLoss) {
-      await redisClient.zadd(`sl:${order.symbol}:${order.side}`, Number(order.stopLoss), order.id);
-    }
-    if (order.status === "open" && order.takeProfit) {
-      await redisClient.zadd(`tp:${order.symbol}:${order.side}`, Number(order.takeProfit), order.id);
-    }
+    await addOrderTriggers(order);
   }
 
-  for (const symbol of symbols) {
-    await redisClient.sadd("active:symbols", symbol);
-  }
+  // Prices must flow for every symbol an order is waiting on
+  for (const symbol of symbols) subscribeSymbol(symbol);
 
-  console.log(`[RebuildTriggers] Restored ${activeOrders.length} orders across ${symbols.size} symbols into Redis`);
+  return { orders: activeOrders.length, symbols: symbols.size };
+}
+
+const RECONCILE_INTERVAL_MS = 60_000;
+
+// Rebuild on boot, then keep reconciling in the background.
+export function startTriggerReconciler() {
+  let running = false;
+  const tick = async (firstRun: boolean) => {
+    if (running) return;
+    running = true;
+    try {
+      const result = await rebuildTriggers();
+      if (firstRun) {
+        console.log(`[Reconcile] Restored ${result.orders} orders across ${result.symbols} symbols into Redis`);
+      }
+    } catch (error) {
+      console.error("[Reconcile] Failed to rebuild Redis triggers from Postgres:", error);
+    } finally {
+      running = false;
+    }
+  };
+  void tick(true);
+  const timer = setInterval(() => void tick(false), RECONCILE_INTERVAL_MS);
+  return () => clearInterval(timer);
 }

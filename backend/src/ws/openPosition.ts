@@ -1,7 +1,7 @@
 import { db } from "../db";
 import { eq, and, gte, sql } from "drizzle-orm";
 import { orders, wallet_transactions, wallets } from "../db/schema";
-import { redisClient } from "../redis/client";
+import { addOrderTriggers, bestEffort } from "../redis/orderTriggers";
 
 // ========== OPEN POSITION (Trigger Price Hit) ==========
 export async function openPosition(
@@ -111,9 +111,7 @@ export async function openPosition(
 
   // SL/TP only start watching once the position is actually open
   if (opened) {
-    if (order.stopLoss)
-      await redisClient.zadd(`sl:${symbol}:${order.side}`, Number(order.stopLoss), orderId);
-    if (order.takeProfit)
-      await redisClient.zadd(`tp:${symbol}:${order.side}`, Number(order.takeProfit), orderId);
+    await bestEffort("register SL/TP on fill", () =>
+      addOrderTriggers({ ...order, status: "open" }));
   }
 }
