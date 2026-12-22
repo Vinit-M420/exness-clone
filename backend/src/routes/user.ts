@@ -1,167 +1,100 @@
 import { config } from "../config";
 import { db } from "../db";
 import { Hono } from "hono";
-import { eq } from "drizzle-orm"
+import { and, eq, ne, sql } from "drizzle-orm"
 import { users, users_watchlist } from "../db/schema"
 import { UpdateEmailSchema, UpdatePwdSchema } from "../schemas/user_schema";
 import { HttpStatusCode } from "../schemas/http_response";
+import { validationErrorBody } from "../schemas/validation";
+import { isUniqueViolation } from "../db/wallets";
 import { jwt } from "hono/jwt";
 import { Watchlist_Schema } from "../schemas/watchlist_schema";
 
 const userRouter = new Hono()
 
-userRouter.use("/*",
-  jwt({
-    secret: config.jwtSecret,
-    alg: "HS256",
-  })
-)
+userRouter.use("/*", jwt({ secret: config.jwtSecret, alg: "HS256" }))
 
-userRouter.get("/me", async (c) =>{
-    const payload = c.get("jwtPayload");
-    
-    if (!payload) return c.json({ message: "Unauthorized" }, HttpStatusCode.Unauthorized);
-    
-    const userId = payload.id;
-
-    try{
-        const response = await db.select({name: users.name, email: users.email })
+userRouter.get("/me", async (c) => {
+    const { id: userId } = c.get("jwtPayload");
+    const response = await db.select({ name: users.name, email: users.email })
         .from(users)
         .where(eq(users.id, userId))
         .then(res => res[0]);
-        // console.log(response);
-        return c.json({ response }, HttpStatusCode.Ok)
-
-    } catch(err){
-        return c.json({
-            message: "Error in finding the user's detail",
-            error: err
-    }, HttpStatusCode.ServerError);
-}
+    if (!response) return c.json({ message: "User not found" }, HttpStatusCode.NotFound);
+    return c.json({ response }, HttpStatusCode.Ok)
 })
 
 userRouter.put("/password", async (c) => {
-    const { id } = await c.get("jwtPayload");
-    const body = await c.req.json();
+    const { id } = c.get("jwtPayload");
+    const parsed = UpdatePwdSchema.safeParse(await c.req.json());
+    if (!parsed.success)
+        return c.json(validationErrorBody(parsed.error), HttpStatusCode.BadRequest);
+    const { password } = parsed.data;
 
-    const parsedBodyWithSuccess = UpdatePwdSchema.safeParse(body);
+    const [user] = await db.select({ password: users.password }).from(users).where(eq(users.id, id)).limit(1);
+    if (!user) return c.json({ message: "User not found" }, HttpStatusCode.NotFound);
 
-    if(!parsedBodyWithSuccess.success){
-        return c.json({
-            message: "Password has incorrect format",
-            errors: parsedBodyWithSuccess.error.flatten(),
-        }, HttpStatusCode.BadRequest);
-    }
+    if (await Bun.password.verify(password, user.password))
+        return c.json({ message: "New password must be different" }, HttpStatusCode.BadRequest);
 
-    try{
-        const [user] = await db
-        .select({ password: users.password })
-        .from(users)
-        .where(eq(users.id, id))
-        .limit(1);
-
-        if (!user) return c.json({ message: "User not found" }, HttpStatusCode.NotFound);
-
-        const isSame = await Bun.password.verify(body.password, user.password);
-        if (isSame) return c.json({ message: "New password must be different" }, HttpStatusCode.BadRequest);
-
-        const newHash = await Bun.password.hash(body.password);
-        await db.update(users).set({ password: newHash }).where(eq(users.id, id));
-        
-        return c.json({  message: "Updated your user's password" }, HttpStatusCode.Ok)
-    }
-    catch(err){
-        return c.json({
-            message: "Error in updating the user's password",
-            error: err
-        }, HttpStatusCode.ServerError)
-    }
+    const newHash = await Bun.password.hash(password, { algorithm: "bcrypt" });
+    await db.update(users).set({ password: newHash }).where(eq(users.id, id));
+    return c.json({ message: "Updated your user's password" }, HttpStatusCode.Ok)
 });
 
-
 userRouter.put("/email", async (c) => {
-    const { id } = await c.get("jwtPayload");
-    const body = await c.req.json();
+    const { id } = c.get("jwtPayload");
+    const parsed = UpdateEmailSchema.safeParse(await c.req.json());
+    if (!parsed.success)
+        return c.json(validationErrorBody(parsed.error), HttpStatusCode.BadRequest);
+    const { email } = parsed.data;
 
-    const parsedBodyWithSuccess = UpdateEmailSchema.safeParse(body);
+    const [taken] = await db.select({ id: users.id }).from(users)
+        .where(and(sql`lower(${users.email}) = ${email}`, ne(users.id, id))).limit(1);
+    if (taken) return c.json({ message: "That email is already in use" }, HttpStatusCode.Conflict);
 
-    if(!parsedBodyWithSuccess.success){
-        return c.json({
-            message: "Email has incorrect format",
-            errors: parsedBodyWithSuccess.error.flatten(),
-        }, HttpStatusCode.BadRequest);
+    try {
+        await db.update(users).set({ email }).where(eq(users.id, id));
+    } catch (err) {
+        if (isUniqueViolation(err))
+            return c.json({ message: "That email is already in use" }, HttpStatusCode.Conflict);
+        throw err;
     }
-
-    try{
-        await db.update(users)
-            .set({ email: body.email })
-            .where(eq(users.id, id))
-        
-        return c.json({  message: "Updated your user's email" }, HttpStatusCode.Ok)
-    }catch(err){
-        return c.json({
-            message: "Error in updating the user's email",
-            error: err
-        }, HttpStatusCode.ServerError)
-    }
+    return c.json({ message: "Updated your user's email" }, HttpStatusCode.Ok)
 });
 
 userRouter.get("/watchlist", async (c) => {
-    const payload = c.get("jwtPayload");
-    if (!payload) return c.json({ message: "Unauthorized" }, HttpStatusCode.Unauthorized);
-    const userId = payload.id;
+    const { id: userId } = c.get("jwtPayload");
+    const symbolList = await db.select({ symbol: users_watchlist.symbol, orderIndex: users_watchlist.orderIndex })
+        .from(users_watchlist)
+        .where(eq(users_watchlist.userId, userId))
+        .orderBy(users_watchlist.orderIndex);
 
-
-    const symbolList = await db.select({symbol: users_watchlist.symbol, orderIndex: users_watchlist.orderIndex})
-                    .from(users_watchlist)
-                    .where(eq(users_watchlist.userId, userId))
-                    .orderBy(users_watchlist.orderIndex);
-
-
-    return c.json({ message: "Watchlist returned", symbolList }, HttpStatusCode.Ok); 
+    return c.json({ message: "Watchlist returned", symbolList }, HttpStatusCode.Ok);
 });
 
 userRouter.put("/watchlist", async (c) => {
-  const payload = c.get("jwtPayload");
-  if (!payload) {
-    return c.json({ message: "Unauthorized" }, HttpStatusCode.Unauthorized);
-  }
+    const { id: userId } = c.get("jwtPayload");
+    const parsed = Watchlist_Schema.safeParse(await c.req.json());
+    if (!parsed.success)
+        return c.json(validationErrorBody(parsed.error, "Watchlist has incorrect format"), HttpStatusCode.BadRequest);
+    const symbols = parsed.data;
 
-  const body = await c.req.json();
-  const parsed = Watchlist_Schema.safeParse(body);
+    await db.transaction(async (tx) => {
+        await tx.delete(users_watchlist).where(eq(users_watchlist.userId, userId));
+        // An emptied watchlist is valid - drizzle throws on insert().values([])
+        if (symbols.length === 0) return;
+        await tx.insert(users_watchlist).values(
+            symbols.map((item) => ({
+                userId,
+                symbol: item.symbol,
+                orderIndex: item.orderIndex,
+                updatedAt: new Date(),
+            }))
+        ).onConflictDoNothing();
+    });
 
-  if (!parsed.success) {
-    return c.json(
-      {
-        message: "Watchlist has incorrect format",
-        errors: parsed.error
-      },
-      HttpStatusCode.BadRequest
-    );
-  }
-
-  const userId = payload.id;
-  const symbols = parsed.data; 
-
-  await db.transaction(async (tx) => {
-    await tx
-      .delete(users_watchlist)
-      .where(eq(users_watchlist.userId, userId));
-
-    // An emptied watchlist is valid - drizzle throws on insert().values([])
-    if (symbols.length === 0) return;
-    await tx.insert(users_watchlist).values(
-      symbols.map((item: { symbol: string; orderIndex: number; }) => ({
-        userId,
-        symbol: item.symbol,
-        orderIndex: item.orderIndex,
-        updatedAt: new Date(), 
-      }))
-    ).onConflictDoNothing();
-  });
-
-  return c.json({ message: "Watchlist updated" });
+    return c.json({ message: "Watchlist updated" });
 });
-
 
 export default userRouter;

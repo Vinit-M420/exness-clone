@@ -8,4 +8,4 @@ export const Watchlist_Schema = z.array(
     symbol: SymbolEnum,
     orderIndex: z.number().int().positive(),
   })
-);
+).max(50, "A watchlist can hold at most 50 symbols");
