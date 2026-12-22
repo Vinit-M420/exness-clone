@@ -1,15 +1,13 @@
 # backend
 
-To install dependencies:
+Bun + Hono API, price WebSocket and order trigger engine. See the root
+README for architecture and deployment.
 
 ```bash
 bun install
+cp .env.example .env     # fill in DATABASE_URL, JWT_SECRET, FINNHUB_API_KEY
+bun run dev              # API + /ws on :3002, legacy WS on :3001
+bun run test             # unit/integration tests (needs Redis on REDIS_URL)
+bun run typecheck
+bun run db:migrate       # apply drizzle/migrations to DATABASE_URL
 ```
-
-To run:
-
-```bash
-bun run index.ts
-```
-
-This project was created using `bun init` in bun v1.3.3. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.

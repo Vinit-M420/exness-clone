@@ -52,7 +52,9 @@ export function startTriggerReconciler() {
         console.log(`[Reconcile] Restored ${result.orders} orders across ${result.symbols} symbols into Redis`);
       }
     } catch (error) {
-      console.error("[Reconcile] Failed to rebuild Redis triggers from Postgres:", error);
+      // Drizzle wraps the driver error; its own message is the whole SQL query
+      const err = error as { message?: string; cause?: { message?: string } };
+      console.error("[Reconcile] Failed to rebuild Redis triggers from Postgres:", err?.cause?.message ?? err?.message ?? error);
     } finally {
       running = false;
     }

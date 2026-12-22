@@ -118,7 +118,7 @@ They are a core part of how trading platforms automate decision-making.
 
 Also for the limited scope of the project, I have specified the trading to limited quantity of stocks, finance, ETFs and cryptocurrencies. The selected symbols can be found in
 
-` '/backend/src/data/allsymbol.ts' `
+`data/allsymbols.ts` (shared by the frontend and backend)
 
 ### Backend Overview
 Backend built using Bun JS, Drizzle ORM and Finnhub API.
@@ -154,9 +154,9 @@ Responsibilities
 
 🔹 **Price Server (PriceServer.ts)**
 
-- Runs a Bun WebSocket server on port 3001
-- Accepts WebSocket connections from frontend clients
-- Broadcasts latest prices to all subscribed clients
+- Served by the API process at `/ws` (plus a legacy WS-only listener on port 3001 for local dev)
+- Each browser subscribes to the symbols it shows; it only receives those
+- The frontend shares one connection per tab (`lib/priceFeed.ts`)
 - Acts as the central hub for real-time price distribution
 
 🔹 **Price Store**
@@ -210,3 +210,50 @@ Closes open positions when:
     - active symbols (of the active orders)
     - trigger prices of each limit orders
     - Stop Loss / Take Profit prices of each limit orders
+
+### Running locally
+
+Requirements: [Bun](https://bun.sh) 1.3+, a Postgres database (the driver targets [Neon](https://neon.tech)), Redis on `localhost:6379`, and a free Finnhub API key.
+
+```bash
+bun install && (cd backend && bun install)
+cp .env.example .env                     # frontend
+cp backend/.env.example backend/.env     # fill in DATABASE_URL, JWT_SECRET, FINNHUB_API_KEY
+(cd backend && bun run db:migrate)       # create/upgrade tables
+bun run dev:all                          # frontend :3000, API + /ws :3002, WS :3001
+```
+
+Checks:
+
+```bash
+bunx tsc --noEmit && bun run lint        # frontend
+bun run test:backend                     # backend tests (needs Redis)
+bun run test:e2e                         # Playwright UI tests (API + WebSocket mocked)
+```
+
+### Deploying
+
+The app is two services:
+
+| Service | What | Suggested host |
+|---|---|---|
+| Frontend | Next.js (`bun run build`, `bun run start`) | Vercel, or any Node host |
+| Backend | One long-running Bun process: REST, `/health` and the price WebSocket at `/ws` on `$PORT` | Railway, Render, Fly.io: anything that runs a Docker image and supports WebSockets |
+
+Plus managed **Postgres** (Neon) and **Redis** (Upstash, Railway Redis, Render Key Value, ...).
+
+1. **Database:** set `DATABASE_URL` and run `cd backend && bun run db:migrate` once, and again after pulling new migrations.
+2. **Backend:** build `backend/Dockerfile` **with the repo root as the build context**, because the backend imports `data/`:
+   ```bash
+   docker build -f backend/Dockerfile -t exness-backend .
+   ```
+   Environment variables (see `backend/.env.example`):
+   - `DATABASE_URL`, `JWT_SECRET`, `FINNHUB_API_KEY` and `REDIS_URL`;
+   - `CORS_ORIGIN=https://your-frontend.example`.
+
+   Use `GET /health` as the health check. Run **one instance**: the trigger engine, price feed and auth rate limiter are in-process.
+3. **Frontend:** set the following, then build. `NEXT_PUBLIC_*` values are baked in at build time.
+   ```
+   NEXT_PUBLIC_API_BASE=https://your-backend.example
+   NEXT_PUBLIC_WS_API_BASE=wss://your-backend.example/ws
+   ```
