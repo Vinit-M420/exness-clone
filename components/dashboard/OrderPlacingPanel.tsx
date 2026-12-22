@@ -5,8 +5,7 @@ import { Button } from '@/components/ui/button'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '../ui/input-group'
 import { Order } from '@/types/orderInterface'
 import { TPSLInput } from '../TPSLinput'
-import { orders } from '@/backend/src/db/schema'
-import { usePriceStore } from './hooks/usePriceStoreHook'
+import { useTicker } from './hooks/usePriceStoreHook'
 import { toast } from 'sonner'
 import { displaySymbol } from './funcs/orderStatusToasts'
 import { formatPrice } from './funcs/deriveAskBid'
@@ -32,8 +31,8 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender} : 
   const [takeProfit, setTakeProfit] = useState('')
   const [stopLoss, setStopLoss] = useState('')
   const [triggerPrice, setTriggerPrice] = useState('');
-  const { tickers } = usePriceStore();
-  const ticker = tickers[selectedSymbol || 'BINANCE:SOLUSDT']
+  // Re-renders only when this symbol ticks
+  const ticker = useTicker(selectedSymbol)
 
   const buyPrice = ticker?.ask ?? 0
   const sellPrice = ticker?.bid ?? 0
@@ -84,8 +83,7 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender} : 
         return;
       }
 
-      const data = await res.json();
-      console.log("Order placed successfully:", data);
+      await res.json().catch(() => null);
       // if (data.order) {
       //   setOrders(prevOrders => [...prevOrders, data.order]);
       // }
@@ -93,7 +91,6 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender} : 
         description: `${side === 'BUY' ? 'Buy' : 'Sell'} ${volume} ${displaySymbol(selectedSymbol ?? '')}`,
       });
       setTableRerender(true);
-      console.log("Orders: ", orders);
 
     } catch (e) {
       console.error("Error:", e);
@@ -127,15 +124,13 @@ export default function OrderPlacingPanel({ selectedSymbol, setTableRerender} : 
         return;
       }
 
-      const data = await res.json();
-      console.log("Limit Order placed successfully:", data);
+      await res.json().catch(() => null);
       // if (data.order) {
       //   setOrders(prevOrders => [...prevOrders, data.order]);
       // }
       toast.success(res.status === 200 ? "Order already placed" : "Limit order placed", {
         description: `${side === 'BUY' ? 'Buy' : 'Sell'} ${volume} ${displaySymbol(selectedSymbol ?? '')} @ ${triggerPrice} - fills when price reaches it`,
       });
-      console.log("Orders: ", orders);
       setTableRerender(true);
     } catch (e) {
       console.error("Error:", e);

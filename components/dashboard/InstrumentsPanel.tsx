@@ -34,11 +34,6 @@ export default function InstrumentsPanel({ selectedSymbol, setSelectedSymbol }: 
     setJwtToken(token);
   }, [])
 
-  // In your InstrumentsPanel component, add some debugging
-  useEffect(() => {
-    console.log("Tickers updated:", tickers);
-  }, [tickers]);
-
   useEffect(() => {
     const fetchWatchlist = async () => {
       try {

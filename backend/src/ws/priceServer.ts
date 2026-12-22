@@ -19,10 +19,8 @@ export function newClientData(): ClientData {
   return { symbols: new Set() };
 }
 
-// Legacy behaviour kept for frontends that read prices without subscribing:
-// a client that never subscribed gets everything.
 function wants(client: Client, symbol: string) {
-  return client.data.symbols.size === 0 || client.data.symbols.has(symbol);
+  return client.data.symbols.has(symbol);
 }
 
 function broadcastTrades(msg: TradeMessage) {
