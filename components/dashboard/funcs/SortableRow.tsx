@@ -7,6 +7,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
          AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,  AlertDialogTrigger, } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button";
 import { Ticker } from "@/types/tickerType";
+import { formatPrice } from "./deriveAskBid";
 
 interface SortableRowProps {
   item: SymbolType
@@ -106,14 +107,14 @@ export function SortableRow({ item, ticker, onDelete, setSelectedSymbol }: Sorta
       {/* Bid */}
       <TableCell className="px-1 py-2 w-[27%]">
         <div className={`flex items-center justify-end text-xs font-mono ${item.signal ? 'text-green-400' : 'text-red-400'} ${item.signal ? 'bg-green-500/10' : 'bg-red-500/10'} px-2 rounded`}>
-          {ticker?.bid?.toFixed(2) ?? "-"}
+          {ticker?.bid !== undefined ? formatPrice(ticker.bid) : "-"}
         </div>
       </TableCell>
 
       {/* Ask */}
       <TableCell className="px-1 py-2 w-[27%]">
         <div className="flex items-center justify-end px-2 text-xs font-mono text-gray-400">
-          {ticker?.ask?.toFixed(2) ?? "-"}
+          {ticker?.ask !== undefined ? formatPrice(ticker.ask) : "-"}
         </div>
       </TableCell>
     </TableRow>
