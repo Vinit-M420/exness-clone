@@ -158,6 +158,11 @@ export default function DashboardPage() {
         onCloseSymbol={handleCloseTab}
         onAddSymbol={setSelectedSymbol}
         walletBalance={walletBalance}
+        onDeposited={(balance) => {
+          // Show the new balance immediately, then confirm with the server
+          setWalletBalance((prev) => ({ currency: prev?.currency ?? 'USD', balance: String(balance) }))
+          fetchWallet()
+        }}
       />
       {/* Exactly one viewport tall: the navbar is fixed (48px), so the shell
           pads 48px + the 8px gutter at the top and never scrolls. Every panel
